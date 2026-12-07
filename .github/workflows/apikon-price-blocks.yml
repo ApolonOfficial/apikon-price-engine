@@ -1,0 +1,516 @@
+name: APIKON R2 Price Engine 5.3.6
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apikon-price-blocks-v536
+  cancel-in-progress: false
+
+jobs:
+  price-engine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Build verified DM price blocks
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: "true"
+
+        run: |
+          python3 - <<'PY'
+          import os
+          import csv
+          import io
+          import re
+          import json
+          import hashlib
+          import zipfile
+          import tempfile
+          import subprocess
+          from decimal import Decimal, InvalidOperation
+          from collections import defaultdict
+
+          VERSION = "5.3.6"
+          BUCKET = "apikon-life-prices"
+          ENDPOINT = os.environ["R2_ENDPOINT"]
+
+          CHAIN = "dm"
+          PRICE_DATE = "2026-12-07"
+
+          SHA = (
+              "5a71b6e2f87f6e314f2115a7b121d94b72"
+              "efcb04418c8f476087edac7d844d7a"
+          )
+
+          SOURCE = (
+              f"national-crawler/{PRICE_DATE}/"
+              f"{CHAIN}/{SHA}/retailer.zip"
+          )
+
+          PREFIX = (
+              f"price-blocks/v536/{PRICE_DATE}/"
+              f"{CHAIN}/{SHA}/"
+          )
+
+          MAX_BLOCK_BYTES = 512 * 1024
+
+          def require(condition, reason):
+              if not condition:
+                  raise RuntimeError(reason)
+
+          def aws(*args):
+              return subprocess.check_output(
+                  [
+                      "aws",
+                      *args,
+                      "--endpoint-url",
+                      ENDPOINT
+                  ],
+                  timeout=300
+              )
+
+          def digest(data):
+              return hashlib.sha256(data).hexdigest()
+
+          def money(value):
+              value = str(value or "").strip()
+
+              if not value:
+                  return None
+
+              try:
+                  number = Decimal(
+                      value.replace(",", ".")
+                  )
+              except InvalidOperation:
+                  return None
+
+              if (
+                  not number.is_finite()
+                  or number < 0
+                  or number > 1000000
+              ):
+                  return None
+
+              return format(number, "f")
+
+          def availability(value):
+              value = str(value or "").strip().lower()
+
+              if value in ("true", "1", "yes", "da"):
+                  return True
+
+              if value in ("false", "0", "no", "ne"):
+                  return False
+
+              return None
+
+          def encode(data):
+              return json.dumps(
+                  data,
+                  ensure_ascii=False,
+                  separators=(",", ":"),
+                  allow_nan=False
+              ).encode("utf-8")
+
+          def upload(key, data, tmp):
+              path = os.path.join(tmp, "upload.json")
+
+              with open(path, "wb") as f:
+                  f.write(data)
+
+              aws(
+                  "s3", "cp",
+                  path,
+                  f"s3://{BUCKET}/{key}",
+                  "--content-type", "application/json",
+                  "--only-show-errors"
+              )
+
+              check = os.path.join(tmp, "check.json")
+
+              aws(
+                  "s3", "cp",
+                  f"s3://{BUCKET}/{key}",
+                  check,
+                  "--only-show-errors"
+              )
+
+              with open(check, "rb") as f:
+                  downloaded = f.read()
+
+              require(
+                  digest(downloaded) == digest(data),
+                  "UPLOAD_VERIFICATION_FAILED"
+              )
+
+          print("APIKON R2 PRICE ENGINE", VERSION)
+
+          with tempfile.TemporaryDirectory() as tmp:
+
+              archive = os.path.join(tmp, "retailer.zip")
+
+              metadata = json.loads(aws(
+                  "s3api", "head-object",
+                  "--bucket", BUCKET,
+                  "--key", SOURCE
+              ))
+
+              require(
+                  0 < metadata["ContentLength"]
+                  <= 20 * 1024**2,
+                  "INVALID_ARCHIVE_SIZE"
+              )
+
+              aws(
+                  "s3", "cp",
+                  f"s3://{BUCKET}/{SOURCE}",
+                  archive,
+                  "--only-show-errors"
+              )
+
+              with open(archive, "rb") as f:
+                  raw = f.read()
+
+              require(
+                  digest(raw) == SHA,
+                  "ARCHIVE_SHA_MISMATCH"
+              )
+
+              print("SOURCE_ARCHIVE_VERIFIED: TRUE")
+
+              datasets = {}
+
+              with zipfile.ZipFile(archive) as z:
+
+                  require(
+                      set(z.namelist()) == {
+                          "manifest.json",
+                          "stores.csv",
+                          "products.csv",
+                          "prices.csv"
+                      } and len(z.namelist()) == 4,
+                      "INVALID_ARCHIVE_STRUCTURE"
+                  )
+
+                  require(
+                      sum(
+                          x.file_size
+                          for x in z.infolist()
+                      ) <= 100 * 1024**2,
+                      "UNPACKED_SIZE_LIMIT"
+                  )
+
+                  require(
+                      z.getinfo(
+                          "manifest.json"
+                      ).file_size <= 65536,
+                      "MANIFEST_SIZE_LIMIT"
+                  )
+
+                  manifest = json.loads(
+                      z.read("manifest.json")
+                  )
+
+                  require(
+                      manifest["chain"] == CHAIN
+                      and manifest["price_date"]
+                      == PRICE_DATE,
+                      "MANIFEST_MISMATCH"
+                  )
+
+                  for name in [
+                      "stores.csv",
+                      "products.csv",
+                      "prices.csv"
+                  ]:
+
+                      content = z.read(name)
+                      info = manifest["files"][name]
+
+                      require(
+                          digest(content) == info["sha256"]
+                          and len(content) == info["bytes"],
+                          "CSV_INTEGRITY_ERROR"
+                      )
+
+                      reader = csv.DictReader(
+                          io.StringIO(
+                              content.decode("utf-8-sig"),
+                              newline=""
+                          ),
+                          strict=True
+                      )
+
+                      require(
+                          reader.fieldnames == info["columns"],
+                          "CSV_HEADER_MISMATCH"
+                      )
+
+                      rows = list(reader)
+
+                      require(
+                          len(rows) == info["rows"],
+                          "CSV_COUNT_MISMATCH"
+                      )
+
+                      require(
+                          all(
+                              None not in row
+                              and None not in row.values()
+                              for row in rows
+                          ),
+                          "INVALID_CSV_ROW"
+                      )
+
+                      datasets[name] = rows
+
+                      print("VERIFIED:", name, len(rows))
+
+              products = {}
+
+              for row in datasets["products.csv"]:
+
+                  pid = row["product_id"].strip()
+
+                  require(
+                      bool(pid) and len(pid) <= 128,
+                      "INVALID_PRODUCT_ID"
+                  )
+
+                  require(
+                      pid not in products,
+                      "DUPLICATE_PRODUCT_ID"
+                  )
+
+                  products[pid] = row
+
+              stores = {}
+
+              for row in datasets["stores.csv"]:
+
+                  sid = row["store_id"].strip()
+
+                  require(
+                      bool(sid) and sid not in stores,
+                      "INVALID_STORE_ID"
+                  )
+
+                  stores[sid] = row
+
+              blocks = defaultdict(
+                  lambda: defaultdict(list)
+              )
+
+              accepted = 0
+              rejected = 0
+              duplicates = 0
+              seen = set()
+
+              for row in datasets["prices.csv"]:
+
+                  pid = row["product_id"].strip()
+                  sid = row["store_id"].strip()
+
+                  price = money(row["price"])
+
+                  if (
+                      pid not in products
+                      or sid not in stores
+                      or price is None
+                      or Decimal(price) <= 0
+                  ):
+                      rejected += 1
+                      continue
+
+                  product_id = f"{CHAIN}:{pid}"
+
+                  block_id = digest(
+                      product_id.encode("utf-8")
+                  )[:2]
+
+                  store = stores[sid]
+
+                  offer = {
+                      "product_id": product_id,
+                      "chain": CHAIN,
+                      "store_id": sid,
+                      "price_scope": (
+                          "national"
+                          if sid == "all"
+                          else "store"
+                      ),
+                      "city": store["city"] or None,
+                      "address": store["address"] or None,
+                      "price": price,
+                      "currency": "EUR",
+                      "price_date": PRICE_DATE,
+                      "unit_price": money(
+                          row.get("unit_price")
+                      ),
+                      "best_price_30": money(
+                          row.get("best_price_30")
+                      ),
+                      "anchor_price": money(
+                          row.get("anchor_price")
+                      ),
+                      "special_price": money(
+                          row.get("special_price")
+                      ),
+                      "special_sale_type": (
+                          row.get("special_sale_type")
+                          or None
+                      ),
+                      "anchor_price_date": (
+                          row.get("anchor_price_date")
+                          or None
+                      ),
+                      "available": availability(
+                          row.get("available")
+                      ),
+                      "verified": False
+                  }
+
+                  signature = encode(offer)
+
+                  if signature in seen:
+                      duplicates += 1
+                      continue
+
+                  seen.add(signature)
+
+                  blocks[block_id][product_id].append(
+                      offer
+                  )
+
+                  accepted += 1
+
+              require(
+                  accepted + rejected + duplicates
+                  == len(datasets["prices.csv"]),
+                  "PRICE_ACCOUNTING_ERROR"
+              )
+
+              require(
+                  accepted > 0,
+                  "NO_VALID_PRICES"
+              )
+
+              print("ACCEPTED_PRICES:", accepted)
+              print("REJECTED_PRICES:", rejected)
+              print("DUPLICATE_PRICES:", duplicates)
+
+              prepared = []
+
+              for block_id, entries in sorted(
+                  blocks.items()
+              ):
+
+                  payload = encode({
+                      "version": VERSION,
+                      "chain": CHAIN,
+                      "price_date": PRICE_DATE,
+                      "source_sha256": SHA,
+                      "block_id": block_id,
+                      "production_verified": False,
+                      "products": dict(entries)
+                  })
+
+                  require(
+                      len(payload) <= MAX_BLOCK_BYTES,
+                      "PRICE_BLOCK_TOO_LARGE"
+                  )
+
+                  prepared.append((
+                      block_id,
+                      payload,
+                      len(entries),
+                      sum(len(x) for x in entries.values())
+                  ))
+
+              require(
+                  len(prepared) <= 256,
+                  "TOO_MANY_BLOCKS"
+              )
+
+              report = []
+              total_bytes = 0
+
+              for block_id, payload, count, offers in prepared:
+
+                  key = PREFIX + block_id + ".json"
+
+                  upload(key, payload, tmp)
+
+                  report.append({
+                      "block_id": block_id,
+                      "key": key,
+                      "sha256": digest(payload),
+                      "bytes": len(payload),
+                      "products": count,
+                      "offers": offers
+                  })
+
+                  total_bytes += len(payload)
+
+                  if len(report) % 32 == 0:
+                      print(
+                          "BLOCKS_VERIFIED:",
+                          len(report),
+                          "/",
+                          len(prepared)
+                      )
+
+              require(
+                  sum(x["offers"] for x in report)
+                  == accepted,
+                  "BLOCK_COUNT_MISMATCH"
+              )
+
+              index = encode({
+                  "version": VERSION,
+                  "status": "pilot_ready",
+                  "chain": CHAIN,
+                  "price_date": PRICE_DATE,
+                  "source_key": SOURCE,
+                  "source_sha256": SHA,
+                  "hash_algorithm": "sha256-first-2-hex",
+                  "blocks_count": len(report),
+                  "prices_count": accepted,
+                  "rejected_count": rejected,
+                  "duplicates_count": duplicates,
+                  "total_bytes": total_bytes,
+                  "production_enabled": False,
+                  "production_verified": False,
+                  "blocks": report
+              })
+
+              upload(
+                  PREFIX + "manifest.json",
+                  index,
+                  tmp
+              )
+
+              print("==============================")
+              print("APIKON R2 PRICE ENGINE COMPLETE")
+              print("SOURCE_PRODUCTS:", len(products))
+              print("SOURCE_PRICES:", len(datasets["prices.csv"]))
+              print("PRICES_EXPORTED:", accepted)
+              print("PRICES_REJECTED:", rejected)
+              print("PRICES_DUPLICATED:", duplicates)
+              print("BLOCKS_VERIFIED:", len(report))
+              print("TOTAL_BYTES:", total_bytes)
+              print("MANIFEST_VERIFIED: TRUE")
+              print("D1_MODIFIED: FALSE")
+              print("SUPABASE_MODIFIED: FALSE")
+              print("SOURCE_ARCHIVE_MODIFIED: FALSE")
+              print("PRODUCTION_ENABLED: FALSE")
+          PY
