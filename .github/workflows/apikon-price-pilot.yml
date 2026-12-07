@@ -1,0 +1,45 @@
+name: APIKON Price Engine - pilot
+
+on:
+  workflow_dispatch:
+    inputs:
+      chain:
+        description: Odaberi trgovinu
+        required: true
+        default: dm
+        type: choice
+        options:
+          - dm
+          - eurospin
+          - konzum
+          - spar
+          - lidl
+          - kaufland
+          - tommy
+          - studenac
+
+permissions:
+  contents: read
+
+jobs:
+  crawler:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      TZ: Europe/Zagreb
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --frozen
+      - name: Preuzimanje cjenika
+        env:
+          CHAIN: ${{ inputs.chain }}
+        run: |
+          mkdir -p output
+          timeout 25m uv run --no-sync -m crawler.cli.crawl output/ -c "$CHAIN" -z false -v info
+      - name: Provjera rezultata
+        run: find output -type f -name '*.csv'
