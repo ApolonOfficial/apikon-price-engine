@@ -1,4 +1,4 @@
-name: APIKON Import Engine 5.0.3.5
+name: APIKON Universal Import Engine 5.0.4.8
 
 on:
   workflow_dispatch:
@@ -13,12 +13,11 @@ concurrency:
 jobs:
   import:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 330
 
     steps:
-      - name: Validate archive and import staging rows
+      - name: Universal National Staging
         env:
-          APIKON_IMPORT_URL: ${{ secrets.APIKON_IMPORT_URL }}
           PRICE_DISCOVERY_SECRET: ${{ secrets.PRICE_DISCOVERY_SECRET }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -37,23 +36,36 @@ jobs:
           import subprocess
           import urllib.request
           import urllib.error
+          import urllib.parse
+          import tempfile
           import time
+          import re
+          from datetime import date
 
-          VERSION = "5.0.3.5"
+          VERSION = "5.0.4.8"
 
-          base = os.environ["APIKON_IMPORT_URL"].strip().rstrip("/")
-          secret = os.environ["PRICE_DISCOVERY_SECRET"]
+          BASE = "https://apikon-life-national-import.dominikkisofficial.workers.dev"
+          SECRET = os.environ["PRICE_DISCOVERY_SECRET"]
 
-          expected_base = "https://apikon-life-national-import.dominikkisofficial.workers.dev"
+          CHAINS = set("""
+          dm konzum spar lidl kaufland plodine tommy
+          studenac eurospin ktc metro trgocentar zabac
+          vrutak ribola ntl boso brodokomerc lorenco
+          trgovina-krk roto jadranka_trgovina gavranovic
+          branka djelo_vodice bure dukat stridon pivac
+          bipa zoocity petcentar inovine tisak ina petrol
+          mueller
+          """.split())
 
-          if base != expected_base:
-              raise RuntimeError("INVALID_IMPORT_URL")
+          DATASETS = ("stores", "products", "prices")
 
-          if len(secret) < 32:
-              raise RuntimeError("INVALID_SECRET_LENGTH")
+          MAX_ARCHIVE = 512 * 1024 * 1024
+          MAX_UNPACKED = 2 * 1024 * 1024 * 1024
+          MAX_JOBS = 37
+          DEADLINE = time.monotonic() + 18000
 
-          print("APIKON IMPORT ENGINE", VERSION, flush=True)
-          print("CONFIGURATION_VALIDATED", flush=True)
+          if len(SECRET) < 32:
+              raise RuntimeError("INVALID_SECRET")
 
           class NoRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -61,225 +73,320 @@ jobs:
 
           opener = urllib.request.build_opener(NoRedirect())
 
-          def api(path, payload):
+          def require(condition, reason):
+              if not condition:
+                  raise RuntimeError(reason)
+
+          def api(path, payload, allow_partial=False):
               body = json.dumps(payload).encode("utf-8")
 
-              req = urllib.request.Request(
-                  base + path,
-                  data=body,
-                  headers={
-                      "Authorization": "Bearer " + secret,
-                      "Content-Type": "application/json",
-                      "Accept": "application/json",
-                      "User-Agent": "APIKON-Import-Engine/5.0.3.5"
-                  },
-                  method="POST"
-              )
-
-              try:
-                  with opener.open(req, timeout=90) as r:
-                      result = json.load(r)
-
-              except urllib.error.HTTPError as e:
-                  print("API_REQUEST_FAILED", flush=True)
-                  print("ENDPOINT:", path, flush=True)
-                  print("HTTP STATUS:", e.code, flush=True)
-                  print("CONTENT TYPE:", e.headers.get("Content-Type"), flush=True)
-                  print("CF RAY:", e.headers.get("CF-Ray"), flush=True)
-                  print("SERVER:", e.headers.get("Server"), flush=True)
-
-                  response = e.read(2000).decode(
-                      "utf-8", errors="replace"
+              for attempt in range(5):
+                  req = urllib.request.Request(
+                      BASE + path,
+                      data=body,
+                      headers={
+                          "Authorization": "Bearer " + SECRET,
+                          "Content-Type": "application/json",
+                          "Accept": "application/json",
+                          "User-Agent": "APIKON-Import-Engine/5.0.3.5"
+                      },
+                      method="POST"
                   )
 
-                  response = response.replace(secret, "[REDACTED]")
+                  try:
+                      with opener.open(req, timeout=120) as response:
+                          result = json.load(response)
 
-                  print("RESPONSE:", response, flush=True)
-                  raise RuntimeError("API_HTTP_ERROR") from None
+                      if not result.get("success") and not allow_partial:
+                          raise RuntimeError(
+                              str(result.get("reason", "API_REJECTED"))[:200]
+                          )
 
-              except urllib.error.URLError as e:
-                  print("NETWORK_ERROR:", type(e.reason).__name__, flush=True)
-                  raise RuntimeError("API_NETWORK_ERROR") from None
+                      return result
 
-              if not result.get("success"):
-                  print("API REASON:", str(result.get("reason", "UNKNOWN"))[:200])
-                  raise RuntimeError("API_REJECTED_REQUEST")
+                  except urllib.error.HTTPError as error:
+                      print("HTTP_ERROR", error.code, path.split("?")[0], flush=True)
 
-              return result
+                      if error.code not in (429, 500, 502, 503, 504) or attempt == 4:
+                          message = error.read(1000).decode("utf-8", errors="replace")
+                          print(message.replace(SECRET, "[REDACTED]"), flush=True)
+                          raise RuntimeError("API_HTTP_ERROR") from None
 
-          print("CONNECTING_TO_WORKER", flush=True)
+                  except (urllib.error.URLError, TimeoutError):
+                      if attempt == 4:
+                          raise RuntimeError("NETWORK_ERROR") from None
 
-          job = api("/internal/crawler-stage/job", {})["job"]
+                  time.sleep(2 ** attempt)
 
-          assert job["chain"] == "dm"
-          assert job["price_date"] == "2026-12-07"
-          assert job["archive_bytes"] == 672816
+          def sha_stream(stream):
+              digest = hashlib.sha256()
+              size = 0
 
-          print("WORKER_CONNECTION_SUCCESS", flush=True)
-          print("CHAIN:", job["chain"], flush=True)
-          print("PRICE_DATE:", job["price_date"], flush=True)
-          print("ARCHIVE_BYTES:", job["archive_bytes"], flush=True)
+              while True:
+                  chunk = stream.read(1024 * 1024)
 
-          expected_key = (
-              "national-crawler/"
-              + job["price_date"]
-              + "/dm/"
-              + job["archive_sha256"]
-              + "/retailer.zip"
-          )
+                  if not chunk:
+                      break
 
-          assert job["storage_key"] == expected_key
+                  digest.update(chunk)
+                  size += len(chunk)
 
-          print("DOWNLOADING_R2_ARCHIVE", flush=True)
+              return digest.hexdigest(), size
 
-          subprocess.run([
-              "aws", "s3", "cp",
-              "s3://apikon-life-prices/" + job["storage_key"],
-              "retailer.zip",
-              "--endpoint-url", os.environ["R2_ENDPOINT"],
-              "--only-show-errors"
-          ], check=True)
+          print("APIKON UNIVERSAL IMPORT", VERSION, flush=True)
 
-          with open("retailer.zip", "rb") as f:
-              archive = f.read()
+          # Discover archives in R2.
 
-          assert len(archive) == job["archive_bytes"]
+          cursor = None
+          seen_cursors = set()
+          registered = 0
+          queue_errors = 0
 
-          actual_sha = hashlib.sha256(archive).hexdigest()
-
-          assert actual_sha == job["archive_sha256"]
-
-          print("ARCHIVE_SHA256_VERIFIED", flush=True)
-
-          datasets = ("stores", "products", "prices")
-          parsed = {}
-
-          with zipfile.ZipFile(io.BytesIO(archive)) as z:
-
-              expected = {d + ".csv" for d in datasets}
-              expected.add("manifest.json")
-
-              assert set(z.namelist()) == expected
-              assert len(z.namelist()) == 4
-
-              assert sum(
-                  x.file_size for x in z.infolist()
-              ) < 50000000
-
-              assert z.testzip() is None
-
-              internal_manifest = json.loads(
-                  z.read("manifest.json")
+          for page in range(500):
+              query = urllib.parse.urlencode(
+                  {"cursor": cursor} if cursor else {}
               )
 
-              assert internal_manifest["chain"] == job["chain"]
-              assert internal_manifest["price_date"] == job["price_date"]
-              assert internal_manifest["files"] == job["manifest"]["files"]
+              result = api(
+                  "/internal/crawler-queue" + ("?" + query if query else ""),
+                  {},
+                  allow_partial=True
+              )
 
-              print("ZIP_INTEGRITY_VERIFIED", flush=True)
+              require("results" in result, "QUEUE_RESPONSE_INVALID")
 
-              for dataset in datasets:
+              for item in result["results"]:
+                  if item.get("error"):
+                      queue_errors += 1
+                      print("QUEUE_ERROR", item.get("error"), flush=True)
+                  elif item.get("inserted"):
+                      registered += 1
 
-                  name = dataset + ".csv"
-                  raw = z.read(name)
-                  meta = job["manifest"]["files"][name]
+              cursor = result.get("next_cursor")
 
-                  assert len(raw) == meta["bytes"]
+              if not cursor:
+                  break
 
-                  assert hashlib.sha256(
-                      raw
-                  ).hexdigest() == meta["sha256"]
+              require(cursor not in seen_cursors, "CURSOR_LOOP")
+              seen_cursors.add(cursor)
 
-                  reader = csv.DictReader(
-                      io.StringIO(
-                          raw.decode("utf-8-sig"),
-                          newline=""
+          else:
+              raise RuntimeError("QUEUE_PAGE_LIMIT")
+
+          print("ARCHIVES_REGISTERED", registered, flush=True)
+
+          def send_batch(job, dataset, offset, rows):
+              payload = {
+                  "id": job["id"],
+                  "sha": job["archive_sha256"],
+                  "dataset": dataset,
+                  "offset": offset,
+                  "rows": rows
+              }
+
+              if len(json.dumps(payload).encode("utf-8")) > 180000:
+                  require(len(rows) > 1, "ROW_TOO_LARGE")
+                  middle = len(rows) // 2
+
+                  send_batch(job, dataset, offset, rows[:middle])
+                  send_batch(job, dataset, offset + middle, rows[middle:])
+                  return
+
+              result = api("/internal/crawler-stage/batch", payload)
+
+              require(
+                  result.get("accepted") == len(rows),
+                  "BATCH_COUNT_MISMATCH"
+              )
+
+          def process(job):
+              chain = job["chain"]
+              day = job["price_date"]
+              sha = job["archive_sha256"]
+
+              require(chain in CHAINS, "UNKNOWN_CHAIN")
+              require(date.fromisoformat(day).isoformat() == day, "INVALID_DATE")
+              require(re.fullmatch(r"[a-f0-9]{64}", sha), "INVALID_SHA")
+              require(0 < job["archive_bytes"] <= MAX_ARCHIVE, "ARCHIVE_LIMIT")
+
+              expected_key = (
+                  f"national-crawler/{day}/{chain}/{sha}/retailer.zip"
+              )
+
+              require(job["storage_key"] == expected_key, "INVALID_STORAGE_KEY")
+
+              print("PROCESSING", chain, day, flush=True)
+
+              with tempfile.TemporaryDirectory() as directory:
+                  archive = os.path.join(directory, "retailer.zip")
+
+                  subprocess.run([
+                      "aws", "s3", "cp",
+                      "s3://apikon-life-prices/" + expected_key,
+                      archive,
+                      "--endpoint-url", os.environ["R2_ENDPOINT"],
+                      "--only-show-errors"
+                  ], check=True, timeout=1800)
+
+                  with open(archive, "rb") as stream:
+                      actual_sha, actual_bytes = sha_stream(stream)
+
+                  require(actual_sha == sha, "ARCHIVE_SHA_MISMATCH")
+                  require(actual_bytes == job["archive_bytes"], "ARCHIVE_SIZE_MISMATCH")
+
+                  print("ARCHIVE_SHA256_VERIFIED", chain, flush=True)
+
+                  with zipfile.ZipFile(archive) as z:
+                      expected = {d + ".csv" for d in DATASETS}
+                      expected.add("manifest.json")
+
+                      require(set(z.namelist()) == expected, "ZIP_FILES_INVALID")
+                      require(len(z.namelist()) == 4, "ZIP_DUPLICATES")
+
+                      require(
+                          sum(x.file_size for x in z.infolist()) <= MAX_UNPACKED,
+                          "ZIP_SIZE_LIMIT"
                       )
-                  )
 
-                  assert reader.fieldnames == meta["columns"]
+                      require(
+                          z.getinfo("manifest.json").file_size <= 65536,
+                          "MANIFEST_SIZE_LIMIT"
+                      )
 
-                  assert len(set(reader.fieldnames)) == len(
-                      reader.fieldnames
-                  )
+                      manifest = json.loads(z.read("manifest.json"))
 
-                  rows = list(reader)
+                      require(manifest["version"] == "5.0.2", "MANIFEST_VERSION")
+                      require(manifest["chain"] == chain, "CHAIN_MISMATCH")
+                      require(manifest["price_date"] == day, "DATE_MISMATCH")
+                      require(manifest["files"] == job["manifest"]["files"], "MANIFEST_MISMATCH")
 
-                  assert len(rows) == meta["rows"]
+                      # Validate every CSV before staging.
 
-                  assert all(
-                      None not in row and None not in row.values()
-                      for row in rows
-                  )
+                      for dataset in DATASETS:
+                          name = dataset + ".csv"
+                          meta = manifest["files"][name]
 
-                  parsed[dataset] = rows
+                          with z.open(name) as stream:
+                              file_sha, file_bytes = sha_stream(stream)
 
-                  print(
-                      dataset,
-                      len(rows),
-                      "VALIDATED",
-                      flush=True
-                  )
+                          require(file_sha == meta["sha256"], "CSV_SHA_MISMATCH")
+                          require(file_bytes == meta["bytes"], "CSV_SIZE_MISMATCH")
+                          require(meta["rows"] == job[dataset + "_count"], "MANIFEST_COUNT_MISMATCH")
 
-          assert len(parsed["stores"]) == 1
-          assert len(parsed["products"]) == 21846
-          assert len(parsed["prices"]) == 21846
+                          with z.open(name) as raw:
+                              with io.TextIOWrapper(raw, encoding="utf-8-sig", newline="") as stream:
+                                  reader = csv.DictReader(stream, strict=True)
 
-          print("ALL_DATASETS_VALIDATED", flush=True)
+                                  require(reader.fieldnames == meta["columns"], "CSV_HEADER_MISMATCH")
+                                  require(len(set(reader.fieldnames)) == len(reader.fieldnames), "CSV_DUPLICATE_HEADERS")
 
-          total = 0
+                                  required = {
+                                      "stores": {"store_id"},
+                                      "products": {"product_id", "name", "barcode"},
+                                      "prices": {"store_id", "product_id", "price"}
+                                  }[dataset]
 
-          for dataset, rows in parsed.items():
+                                  require(required.issubset(reader.fieldnames), "CSV_SCHEMA_INVALID")
 
-              offset = 0
+                                  count = 0
 
-              while offset < len(rows):
+                                  for row in reader:
+                                      require(None not in row and None not in row.values(), "CSV_ROW_INVALID")
+                                      count += 1
 
-                  batch = rows[offset:offset + 250]
+                                  require(count == meta["rows"], "CSV_COUNT_MISMATCH")
 
-                  while True:
+                          print("CSV_VALIDATED", chain, dataset, count, flush=True)
 
-                      payload = {
-                          "id": job["id"],
-                          "sha": job["archive_sha256"],
-                          "dataset": dataset,
-                          "offset": offset,
-                          "rows": batch
-                      }
+                      # Send validated rows in bounded batches.
 
-                      if len(json.dumps(payload).encode()) <= 220000:
-                          break
+                      total = 0
 
-                      if len(batch) == 1:
-                          raise RuntimeError("ROW_EXCEEDS_BATCH_LIMIT")
+                      for dataset in DATASETS:
+                          offset = 0
+                          batch = []
 
-                      batch = batch[:len(batch)//2]
+                          with z.open(dataset + ".csv") as raw:
+                              with io.TextIOWrapper(raw, encoding="utf-8-sig", newline="") as stream:
+                                  for row in csv.DictReader(stream, strict=True):
+                                      require(time.monotonic() < DEADLINE, "TIME_BUDGET_REACHED")
+
+                                      batch.append(row)
+
+                                      if len(batch) == 250:
+                                          send_batch(job, dataset, offset, batch)
+                                          offset += len(batch)
+                                          batch = []
+
+                                          if offset % 5000 == 0:
+                                              print(chain, dataset, offset, flush=True)
+
+                                  if batch:
+                                      send_batch(job, dataset, offset, batch)
+                                      offset += len(batch)
+
+                          require(
+                              offset == manifest["files"][dataset + ".csv"]["rows"],
+                              "STAGING_COUNT_MISMATCH"
+                          )
+
+                          total += offset
+
+                          print("DATASET_COMPLETE", chain, dataset, offset, flush=True)
+
+                      print("APIKON_STAGING_COMPLETE", chain, total, flush=True)
+
+          completed = 0
+          failed = []
+          seen_jobs = set()
+
+          # Process registered retailers independently.
+
+          for chain in sorted(CHAINS):
+              while completed < MAX_JOBS and time.monotonic() < DEADLINE:
+                  query = urllib.parse.urlencode({"chain": chain})
 
                   result = api(
-                      "/internal/crawler-stage/batch",
-                      payload
+                      "/internal/crawler-stage/job?" + query,
+                      {}
                   )
 
-                  assert result["accepted"] == len(batch)
+                  job = result.get("job")
 
-                  offset += len(batch)
-                  total += len(batch)
+                  if job is None:
+                      break
 
-                  print(
-                      dataset,
-                      offset,
-                      "/",
-                      len(rows),
-                      flush=True
-                  )
+                  if job["id"] in seen_jobs:
+                      failed.append(chain)
+                      print("JOB_NOT_ADVANCING", chain, flush=True)
+                      break
 
-                  time.sleep(0.1)
+                  seen_jobs.add(job["id"])
 
-          assert total == 43693
+                  try:
+                      process(job)
+                      completed += 1
+
+                  except Exception as error:
+                      failed.append(chain)
+                      print(
+                          "IMPORT_FAILED",
+                          chain,
+                          str(error).replace(SECRET, "[REDACTED]")[:300],
+                          flush=True
+                      )
+                      break
 
           print("====================================", flush=True)
-          print("APIKON_STAGING_COMPLETE", total, flush=True)
+          print("APIKON_NATIONAL_IMPORT_SUMMARY", flush=True)
+          print("REGISTERED_ARCHIVES:", registered, flush=True)
+          print("COMPLETED_ARCHIVES:", completed, flush=True)
+          print("FAILED_CHAINS:", failed, flush=True)
+          print("QUEUE_ERRORS:", queue_errors, flush=True)
           print("PRODUCTION_IMPORT_ACTIVE: FALSE", flush=True)
           print("====================================", flush=True)
+
+          if failed or queue_errors:
+              raise RuntimeError("PARTIAL_IMPORT_FAILURE")
 
           PY
