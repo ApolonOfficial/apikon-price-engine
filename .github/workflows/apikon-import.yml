@@ -1,4 +1,4 @@
-name: APIKON Import Engine 5.0.3.4
+name: APIKON Import Engine 5.0.3.5
 
 on:
   workflow_dispatch:
@@ -25,6 +25,7 @@ jobs:
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           AWS_DEFAULT_REGION: auto
           AWS_EC2_METADATA_DISABLED: "true"
+
         run: |
           python3 - <<'PY'
           import os
@@ -35,33 +36,101 @@ jobs:
           import zipfile
           import subprocess
           import urllib.request
+          import urllib.error
           import time
 
-          base = os.environ["APIKON_IMPORT_URL"].rstrip("/")
+          VERSION = "5.0.3.5"
+
+          base = os.environ["APIKON_IMPORT_URL"].strip().rstrip("/")
           secret = os.environ["PRICE_DISCOVERY_SECRET"]
 
+          expected_base = "https://apikon-life-national-import.dominikkisofficial.workers.dev"
+
+          if base != expected_base:
+              raise RuntimeError("INVALID_IMPORT_URL")
+
+          if len(secret) < 32:
+              raise RuntimeError("INVALID_SECRET_LENGTH")
+
+          print("APIKON IMPORT ENGINE", VERSION, flush=True)
+          print("CONFIGURATION_VALIDATED", flush=True)
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          opener = urllib.request.build_opener(NoRedirect())
+
           def api(path, payload):
-              body = json.dumps(payload).encode()
+              body = json.dumps(payload).encode("utf-8")
+
               req = urllib.request.Request(
                   base + path,
                   data=body,
                   headers={
                       "Authorization": "Bearer " + secret,
-                      "Content-Type": "application/json"
+                      "Content-Type": "application/json",
+                      "Accept": "application/json",
+                      "User-Agent": "APIKON-Import-Engine/5.0.3.5"
                   },
                   method="POST"
               )
-              with urllib.request.urlopen(req, timeout=90) as r:
-                  result = json.load(r)
+
+              try:
+                  with opener.open(req, timeout=90) as r:
+                      result = json.load(r)
+
+              except urllib.error.HTTPError as e:
+                  print("API_REQUEST_FAILED", flush=True)
+                  print("ENDPOINT:", path, flush=True)
+                  print("HTTP STATUS:", e.code, flush=True)
+                  print("CONTENT TYPE:", e.headers.get("Content-Type"), flush=True)
+                  print("CF RAY:", e.headers.get("CF-Ray"), flush=True)
+                  print("SERVER:", e.headers.get("Server"), flush=True)
+
+                  response = e.read(2000).decode(
+                      "utf-8", errors="replace"
+                  )
+
+                  response = response.replace(secret, "[REDACTED]")
+
+                  print("RESPONSE:", response, flush=True)
+                  raise RuntimeError("API_HTTP_ERROR") from None
+
+              except urllib.error.URLError as e:
+                  print("NETWORK_ERROR:", type(e.reason).__name__, flush=True)
+                  raise RuntimeError("API_NETWORK_ERROR") from None
+
               if not result.get("success"):
-                  raise RuntimeError("Import API rejected request")
+                  print("API REASON:", str(result.get("reason", "UNKNOWN"))[:200])
+                  raise RuntimeError("API_REJECTED_REQUEST")
+
               return result
+
+          print("CONNECTING_TO_WORKER", flush=True)
 
           job = api("/internal/crawler-stage/job", {})["job"]
 
           assert job["chain"] == "dm"
           assert job["price_date"] == "2026-12-07"
           assert job["archive_bytes"] == 672816
+
+          print("WORKER_CONNECTION_SUCCESS", flush=True)
+          print("CHAIN:", job["chain"], flush=True)
+          print("PRICE_DATE:", job["price_date"], flush=True)
+          print("ARCHIVE_BYTES:", job["archive_bytes"], flush=True)
+
+          expected_key = (
+              "national-crawler/"
+              + job["price_date"]
+              + "/dm/"
+              + job["archive_sha256"]
+              + "/retailer.zip"
+          )
+
+          assert job["storage_key"] == expected_key
+
+          print("DOWNLOADING_R2_ARCHIVE", flush=True)
 
           subprocess.run([
               "aws", "s3", "cp",
@@ -75,51 +144,101 @@ jobs:
               archive = f.read()
 
           assert len(archive) == job["archive_bytes"]
-          assert hashlib.sha256(archive).hexdigest() == job["archive_sha256"]
+
+          actual_sha = hashlib.sha256(archive).hexdigest()
+
+          assert actual_sha == job["archive_sha256"]
+
+          print("ARCHIVE_SHA256_VERIFIED", flush=True)
 
           datasets = ("stores", "products", "prices")
           parsed = {}
 
           with zipfile.ZipFile(io.BytesIO(archive)) as z:
+
               expected = {d + ".csv" for d in datasets}
               expected.add("manifest.json")
 
               assert set(z.namelist()) == expected
               assert len(z.namelist()) == 4
-              assert sum(x.file_size for x in z.infolist()) < 50000000
+
+              assert sum(
+                  x.file_size for x in z.infolist()
+              ) < 50000000
+
               assert z.testzip() is None
 
+              internal_manifest = json.loads(
+                  z.read("manifest.json")
+              )
+
+              assert internal_manifest["chain"] == job["chain"]
+              assert internal_manifest["price_date"] == job["price_date"]
+              assert internal_manifest["files"] == job["manifest"]["files"]
+
+              print("ZIP_INTEGRITY_VERIFIED", flush=True)
+
               for dataset in datasets:
+
                   name = dataset + ".csv"
                   raw = z.read(name)
                   meta = job["manifest"]["files"][name]
 
                   assert len(raw) == meta["bytes"]
-                  assert hashlib.sha256(raw).hexdigest() == meta["sha256"]
+
+                  assert hashlib.sha256(
+                      raw
+                  ).hexdigest() == meta["sha256"]
 
                   reader = csv.DictReader(
-                      io.StringIO(raw.decode("utf-8-sig"), newline="")
+                      io.StringIO(
+                          raw.decode("utf-8-sig"),
+                          newline=""
+                      )
                   )
 
                   assert reader.fieldnames == meta["columns"]
-                  assert len(set(reader.fieldnames)) == len(reader.fieldnames)
+
+                  assert len(set(reader.fieldnames)) == len(
+                      reader.fieldnames
+                  )
 
                   rows = list(reader)
+
                   assert len(rows) == meta["rows"]
-                  assert all(None not in row and None not in row.values()
-                             for row in rows)
+
+                  assert all(
+                      None not in row and None not in row.values()
+                      for row in rows
+                  )
 
                   parsed[dataset] = rows
-                  print(dataset, len(rows), "VALIDATED")
+
+                  print(
+                      dataset,
+                      len(rows),
+                      "VALIDATED",
+                      flush=True
+                  )
+
+          assert len(parsed["stores"]) == 1
+          assert len(parsed["products"]) == 21846
+          assert len(parsed["prices"]) == 21846
+
+          print("ALL_DATASETS_VALIDATED", flush=True)
 
           total = 0
 
           for dataset, rows in parsed.items():
+
               offset = 0
+
               while offset < len(rows):
+
                   batch = rows[offset:offset + 250]
 
                   while True:
+
                       payload = {
                           "id": job["id"],
                           "sha": job["archive_sha256"],
@@ -127,10 +246,13 @@ jobs:
                           "offset": offset,
                           "rows": batch
                       }
+
                       if len(json.dumps(payload).encode()) <= 220000:
                           break
+
                       if len(batch) == 1:
-                          raise RuntimeError("Row exceeds batch limit")
+                          raise RuntimeError("ROW_EXCEEDS_BATCH_LIMIT")
+
                       batch = batch[:len(batch)//2]
 
                   result = api(
@@ -139,11 +261,25 @@ jobs:
                   )
 
                   assert result["accepted"] == len(batch)
+
                   offset += len(batch)
                   total += len(batch)
-                  print(dataset, offset, "/", len(rows))
+
+                  print(
+                      dataset,
+                      offset,
+                      "/",
+                      len(rows),
+                      flush=True
+                  )
+
                   time.sleep(0.1)
 
           assert total == 43693
-          print("APIKON_STAGING_COMPLETE", total)
+
+          print("====================================", flush=True)
+          print("APIKON_STAGING_COMPLETE", total, flush=True)
+          print("PRODUCTION_IMPORT_ACTIVE: FALSE", flush=True)
+          print("====================================", flush=True)
+
           PY
