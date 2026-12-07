@@ -1,7 +1,15 @@
-name: APIKON Universal Import Engine 5.0.4.8
+name: APIKON Universal Import Engine 5.0.6.4
 
 on:
   workflow_dispatch:
+  workflow_run:
+    workflows:
+      - "APIKON National Price Engine 5.0.2"
+    types:
+      - completed
+    branches:
+      - main
+
 
 permissions:
   contents: read
