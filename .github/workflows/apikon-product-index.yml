@@ -1,0 +1,574 @@
+name: APIKON Product Index Builder 5.3.4
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apikon-product-index-v534
+  cancel-in-progress: false
+
+jobs:
+  product-index:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Build DM Product Index
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: "true"
+
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import csv
+          import io
+          import json
+          import hashlib
+          import zipfile
+          import tempfile
+          import subprocess
+          import urllib.request
+          import urllib.error
+          import unicodedata
+          from datetime import datetime, timezone
+
+          VERSION = "5.3.4"
+          LIMIT = 5000
+          BATCH = 10
+
+          BUCKET = "apikon-life-prices"
+
+          DATABASE_ID = (
+              "be39a295-e6fa-4376-a933-18c2e889ca24"
+          )
+
+          ACCOUNT = os.environ[
+              "CLOUDFLARE_ACCOUNT_ID"
+          ].strip()
+
+          TOKEN = os.environ[
+              "CLOUDFLARE_API_TOKEN"
+          ].strip()
+
+          ENDPOINT = os.environ["R2_ENDPOINT"]
+
+          def require(condition, reason):
+              if not condition:
+                  raise RuntimeError(reason)
+
+          require(
+              bool(re.fullmatch(r"[a-f0-9]{32}", ACCOUNT)),
+              "INVALID_ACCOUNT_ID"
+          )
+
+          require(
+              bool(TOKEN) and not any(
+                  c.isspace() for c in TOKEN
+              ),
+              "INVALID_TOKEN_FORMAT"
+          )
+
+          def d1(sql, params=None):
+              url = (
+                  "https://api.cloudflare.com/client/v4/"
+                  f"accounts/{ACCOUNT}/d1/database/"
+                  f"{DATABASE_ID}/query"
+              )
+
+              request = urllib.request.Request(
+                  url,
+                  data=json.dumps({
+                      "sql": sql,
+                      "params": params or []
+                  }).encode(),
+                  headers={
+                      "Authorization": f"Bearer {TOKEN}",
+                      "Content-Type": "application/json"
+                  },
+                  method="POST"
+              )
+
+              try:
+                  with urllib.request.urlopen(
+                      request, timeout=30
+                  ) as response:
+                      data = json.load(response)
+              except urllib.error.HTTPError as error:
+                  raise RuntimeError(
+                      f"D1_HTTP_{error.code}"
+                  ) from None
+
+              require(
+                  data.get("success") is True,
+                  "D1_REQUEST_FAILED"
+              )
+
+              result = data["result"][0]
+
+              require(
+                  result.get("success") is True,
+                  "D1_QUERY_FAILED"
+              )
+
+              return result
+
+          def aws(*args):
+              return subprocess.check_output(
+                  [
+                      "aws",
+                      *args,
+                      "--endpoint-url",
+                      ENDPOINT
+                  ],
+                  timeout=300
+              )
+
+          def normalize(text):
+              text = unicodedata.normalize(
+                  "NFKD", text.casefold()
+              )
+
+              text = "".join(
+                  c for c in text
+                  if not unicodedata.combining(c)
+              )
+
+              text = text.replace("đ", "d")
+
+              return " ".join(
+                  re.sub(r"[^\w]+", " ", text).split()
+              )
+
+          def barcode(value):
+              value = value.strip()
+
+              if not re.fullmatch(
+                  r"[0-9]{8}|[0-9]{12,14}", value
+              ):
+                  return None
+
+              total = sum(
+                  int(c) * (3 if i % 2 == 0 else 1)
+                  for i, c in enumerate(
+                      reversed(value[:-1])
+                  )
+              )
+
+              if (10 - total % 10) % 10 != int(value[-1]):
+                  return None
+
+              return value.zfill(14)
+
+          print("APIKON PRODUCT INDEX", VERSION)
+
+          state = d1(
+              "SELECT * FROM shopping_engine_status "
+              "WHERE id = 1"
+          )["results"]
+
+          require(
+              bool(state)
+              and state[0]["production_enabled"] == 0,
+              "PRODUCTION_MUST_BE_DISABLED"
+          )
+
+          print("D1_CONNECTION: OK")
+
+          objects = json.loads(aws(
+              "s3api",
+              "list-objects-v2",
+              "--bucket", BUCKET,
+              "--prefix", "national-crawler/",
+              "--output", "json"
+          ))
+
+          candidates = []
+
+          for obj in objects.get("Contents", []):
+              key = obj["Key"]
+
+              match = re.fullmatch(
+                  r"national-crawler/(\d{4}-\d{2}-\d{2})/"
+                  r"dm/([a-f0-9]{64})/retailer.zip",
+                  key
+              )
+
+              if match:
+                  candidates.append({
+                      "key": key,
+                      "date": match.group(1),
+                      "sha256": match.group(2),
+                      "size": obj["Size"]
+                  })
+
+          require(
+              bool(candidates),
+              "DM_ARCHIVE_NOT_FOUND"
+          )
+
+          latest_date = max(
+              a["date"] for a in candidates
+          )
+
+          candidates = sorted(
+              [
+                  a for a in candidates
+                  if a["date"] == latest_date
+              ],
+              key=lambda a: a["sha256"]
+          )
+
+          require(
+              len(candidates) <= 5,
+              "TOO_MANY_ARCHIVE_REVISIONS"
+          )
+
+          print("DM_ARCHIVES:", len(candidates))
+
+          verified = []
+
+          with tempfile.TemporaryDirectory() as tmp:
+
+              for index, archive in enumerate(candidates):
+
+                  require(
+                      archive["size"] <= 20 * 1024**2,
+                      "ARCHIVE_TOO_LARGE"
+                  )
+
+                  path = os.path.join(
+                      tmp, f"dm-{index}.zip"
+                  )
+
+                  aws(
+                      "s3", "cp",
+                      f"s3://{BUCKET}/{archive['key']}",
+                      path,
+                      "--only-show-errors"
+                  )
+
+                  with open(path, "rb") as f:
+                      raw = f.read()
+
+                  require(
+                      len(raw) == archive["size"],
+                      "ARCHIVE_SIZE_MISMATCH"
+                  )
+
+                  require(
+                      hashlib.sha256(raw).hexdigest()
+                      == archive["sha256"],
+                      "ARCHIVE_SHA_MISMATCH"
+                  )
+
+                  with zipfile.ZipFile(path) as z:
+
+                      require(
+                          set(z.namelist()) == {
+                              "manifest.json",
+                              "stores.csv",
+                              "products.csv",
+                              "prices.csv"
+                          } and len(z.namelist()) == 4,
+                          "INVALID_ARCHIVE"
+                      )
+
+                      require(
+                          sum(
+                              x.file_size
+                              for x in z.infolist()
+                          ) <= 100 * 1024**2,
+                          "UNPACKED_SIZE_LIMIT"
+                      )
+
+                      require(
+                          z.getinfo(
+                              "manifest.json"
+                          ).file_size <= 65536,
+                          "MANIFEST_SIZE_LIMIT"
+                      )
+
+                      manifest = json.loads(
+                          z.read("manifest.json")
+                      )
+
+                      require(
+                          manifest["chain"] == "dm"
+                          and manifest["price_date"]
+                          == archive["date"],
+                          "MANIFEST_MISMATCH"
+                      )
+
+                      datasets = {}
+                      hashes = {}
+
+                      for name in [
+                          "stores.csv",
+                          "products.csv",
+                          "prices.csv"
+                      ]:
+
+                          content = z.read(name)
+                          info = manifest["files"][name]
+
+                          digest = hashlib.sha256(
+                              content
+                          ).hexdigest()
+
+                          require(
+                              digest == info["sha256"]
+                              and len(content) == info["bytes"],
+                              "CSV_INTEGRITY_ERROR"
+                          )
+
+                          reader = csv.DictReader(
+                              io.StringIO(
+                                  content.decode("utf-8-sig"),
+                                  newline=""
+                              ),
+                              strict=True
+                          )
+
+                          require(
+                              reader.fieldnames
+                              == info["columns"],
+                              "CSV_HEADER_MISMATCH"
+                          )
+
+                          rows = list(reader)
+
+                          require(
+                              len(rows) == info["rows"],
+                              "CSV_COUNT_MISMATCH"
+                          )
+
+                          require(
+                              all(
+                                  None not in row
+                                  and None not in row.values()
+                                  for row in rows
+                              ),
+                              "INVALID_CSV_ROW"
+                          )
+
+                          datasets[name] = rows
+                          hashes[name] = digest
+
+                      verified.append({
+                          "archive": archive,
+                          "datasets": datasets,
+                          "hashes": hashes
+                      })
+
+                      print(
+                          "ARCHIVE_VERIFIED:",
+                          archive["sha256"]
+                      )
+
+          reference = verified[0]
+
+          for item in verified[1:]:
+
+              differences = [
+                  name
+                  for name in reference["hashes"]
+                  if reference["hashes"][name]
+                  != item["hashes"][name]
+              ]
+
+              print(
+                  "ARCHIVE_DIFFERENCES:",
+                  json.dumps(differences)
+              )
+
+              require(
+                  not differences,
+                  "DM_ARCHIVE_REVISIONS_DIFFER"
+              )
+
+          archive = reference["archive"]
+          products = reference["datasets"]["products.csv"]
+          prices = reference["datasets"]["prices.csv"]
+
+          print("PRODUCTS_AVAILABLE:", len(products))
+          print("PRICES_AVAILABLE:", len(prices))
+
+          price_ids = {
+              row["product_id"]
+              for row in prices
+          }
+
+          now = datetime.now(
+              timezone.utc
+          ).isoformat()
+
+          records = []
+          seen = set()
+
+          for row in products:
+
+              external_id = row["product_id"].strip()
+              name = row["name"].strip()
+
+              if not external_id or not name:
+                  continue
+
+              if external_id not in price_ids:
+                  continue
+
+              product_id = f"dm:{external_id}"
+
+              if product_id in seen:
+                  continue
+
+              seen.add(product_id)
+
+              records.append([
+                  product_id,
+                  barcode(row["barcode"]),
+                  name,
+                  normalize(name),
+                  row["brand"].strip() or None,
+                  row["category"].strip() or None,
+                  archive["key"],
+                  now
+              ])
+
+              if len(records) >= LIMIT:
+                  break
+
+          require(
+              len(records) == LIMIT,
+              "INSUFFICIENT_VALID_PRODUCTS"
+          )
+
+          existing = d1(
+              "SELECT COUNT(*) AS total "
+              "FROM shopping_products"
+          )["results"][0]["total"]
+
+          print("INDEX_BEFORE:", existing)
+
+          inserted = 0
+
+          for offset in range(0, len(records), BATCH):
+
+              batch = records[offset:offset + BATCH]
+
+              placeholders = ",".join(
+                  ["(?,?,?,?,?,?,?,?)"] * len(batch)
+              )
+
+              params = [
+                  value
+                  for record in batch
+                  for value in record
+              ]
+
+              result = d1(
+                  "INSERT INTO shopping_products "
+                  "(id,barcode,name,search_name,brand,"
+                  "category,r2_key,updated_at) VALUES "
+                  + placeholders
+                  + " ON CONFLICT(id) DO NOTHING",
+                  params
+              )
+
+              inserted += result.get(
+                  "meta", {}
+              ).get("changes", 0)
+
+              if (offset + len(batch)) % 500 == 0:
+                  print(
+                      "INDEX_PROCESSED:",
+                      offset + len(batch),
+                      "/",
+                      LIMIT
+                  )
+
+          dataset_id = (
+              f"dm:{archive['date']}:"
+              f"{archive['sha256']}"
+          )
+
+          d1(
+              "INSERT INTO shopping_datasets "
+              "(id,chain,price_date,r2_key,sha256,"
+              "prices_count,verified) "
+              "VALUES (?,?,?,?,?,?,0) "
+              "ON CONFLICT(id) DO NOTHING",
+              [
+                  dataset_id,
+                  "dm",
+                  archive["date"],
+                  archive["key"],
+                  archive["sha256"],
+                  len(prices)
+              ]
+          )
+
+          d1(
+              "INSERT INTO shopping_retailers "
+              "(chain,name,active) VALUES (?,?,?) "
+              "ON CONFLICT(chain) DO NOTHING",
+              ["dm", "dm", 1]
+          )
+
+          matched = 0
+
+          for offset in range(0, len(records), 50):
+
+              ids = [
+                  record[0]
+                  for record in records[offset:offset + 50]
+              ]
+
+              placeholders = ",".join(
+                  ["?"] * len(ids)
+              )
+
+              matched += d1(
+                  "SELECT COUNT(*) AS total "
+                  "FROM shopping_products "
+                  "WHERE r2_key = ? AND id IN ("
+                  + placeholders + ")",
+                  [archive["key"]] + ids
+              )["results"][0]["total"]
+
+          require(
+              matched == LIMIT,
+              "INDEX_VERIFICATION_FAILED"
+          )
+
+          d1(
+              "UPDATE shopping_engine_status "
+              "SET version = ?, status = ? "
+              "WHERE id = 1 AND production_enabled = 0",
+              [VERSION, "pilot_index_ready"]
+          )
+
+          total = d1(
+              "SELECT COUNT(*) AS total "
+              "FROM shopping_products"
+          )["results"][0]["total"]
+
+          print("==============================")
+          print("APIKON PRODUCT INDEX COMPLETE")
+          print("PRODUCTS_PROCESSED:", LIMIT)
+          print("PRODUCTS_INSERTED:", inserted)
+          print("PILOT_PRODUCTS_VERIFIED:", matched)
+          print("TOTAL_INDEX_PRODUCTS:", total)
+          print("R2_MODIFIED: FALSE")
+          print("SUPABASE_MODIFIED: FALSE")
+          print("PRODUCTION_ENABLED: FALSE")
+          PY
