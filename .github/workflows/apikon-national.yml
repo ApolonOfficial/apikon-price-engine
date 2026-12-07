@@ -1,0 +1,124 @@
+name: APIKON National Price Engine 5.0.1
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '15 6 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apikon-national-crawler
+  cancel-in-progress: false
+
+jobs:
+  crawler:
+    name: ${{ matrix.chain }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        chain:
+          - dm
+          - konzum
+          - spar
+          - lidl
+          - kaufland
+          - plodine
+          - tommy
+          - studenac
+          - eurospin
+          - ktc
+          - metro
+          - trgocentar
+          - zabac
+          - vrutak
+          - ribola
+          - ntl
+          - boso
+          - brodokomerc
+          - lorenco
+          - trgovina-krk
+          - roto
+          - jadranka_trgovina
+          - gavranovic
+          - branka
+          - djelo_vodice
+          - bure
+          - dukat
+          - stridon
+          - pivac
+          - bipa
+          - zoocity
+          - petcentar
+          - inovine
+          - tisak
+          - ina
+          - petrol
+          - mueller
+
+    env:
+      TZ: Europe/Zagreb
+      PYTHONUTF8: "1"
+      CHAIN: ${{ matrix.chain }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Automatic price discovery
+        run: |
+          mkdir -p output
+          timeout 180m uv run --no-sync \
+            -m crawler.cli.crawl output/ \
+            -c "$CHAIN" -z false -v info
+
+      - name: Validate downloaded data
+        run: |
+          uv run --no-sync python - <<'PY'
+          import csv
+          import os
+          from pathlib import Path
+          from datetime import date
+
+          chain = os.environ["CHAIN"]
+          folder = Path("output") / str(date.today()) / chain
+          summary = []
+
+          for name in ("stores", "products", "prices"):
+              path = folder / f"{name}.csv"
+
+              if not path.is_file():
+                  raise SystemExit(f"Missing file: {path}")
+
+              with path.open(encoding="utf-8-sig", newline="") as f:
+                  reader = csv.reader(f)
+                  header = next(reader, None)
+                  count = sum(1 for row in reader if row)
+
+              if not header or count == 0:
+                  raise SystemExit(f"Empty file: {path}")
+
+              summary.append(f"| {name} | {count} |")
+              print(f"{chain}: {name} = {count}")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write(f"## {chain}\n")
+              f.write("| Dataset | Rows |\n")
+              f.write("|---|---:|\n")
+              f.write("\n".join(summary) + "\n")
+
+          print("APIKON_CRAWL_VALIDATED")
+          PY
