@@ -1,7 +1,16 @@
-name: APIKON National Price Engine 5.0.1
+name: APIKON National Price Engine 5.0.2
 
 on:
   workflow_dispatch:
+    inputs:
+      chain:
+        description: "dm za test ili all za sve trgovine"
+        default: "dm"
+        required: true
+        type: choice
+        options:
+          - dm
+          - all
   schedule:
     - cron: '15 6 * * *'
 
@@ -22,44 +31,7 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        chain:
-          - dm
-          - konzum
-          - spar
-          - lidl
-          - kaufland
-          - plodine
-          - tommy
-          - studenac
-          - eurospin
-          - ktc
-          - metro
-          - trgocentar
-          - zabac
-          - vrutak
-          - ribola
-          - ntl
-          - boso
-          - brodokomerc
-          - lorenco
-          - trgovina-krk
-          - roto
-          - jadranka_trgovina
-          - gavranovic
-          - branka
-          - djelo_vodice
-          - bure
-          - dukat
-          - stridon
-          - pivac
-          - bipa
-          - zoocity
-          - petcentar
-          - inovine
-          - tisak
-          - ina
-          - petrol
-          - mueller
+        chain: ${{ fromJSON(github.event_name == 'schedule' && '["dm","konzum","spar","lidl","kaufland","plodine","tommy","studenac","eurospin","ktc","metro","trgocentar","zabac","vrutak","ribola","ntl","boso","brodokomerc","lorenco","trgovina-krk","roto","jadranka_trgovina","gavranovic","branka","djelo_vodice","bure","dukat","stridon","pivac","bipa","zoocity","petcentar","inovine","tisak","ina","petrol","mueller"]' || inputs.chain == 'all' && '["dm","konzum","spar","lidl","kaufland","plodine","tommy","studenac","eurospin","ktc","metro","trgocentar","zabac","vrutak","ribola","ntl","boso","brodokomerc","lorenco","trgovina-krk","roto","jadranka_trgovina","gavranovic","branka","djelo_vodice","bure","dukat","stridon","pivac","bipa","zoocity","petcentar","inovine","tisak","ina","petrol","mueller"]' || '["dm"]') }}
 
     env:
       TZ: Europe/Zagreb
@@ -78,24 +50,34 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen
 
-      - name: Automatic price discovery
+      - name: Download retailer prices
         run: |
+          echo "PRICE_DATE=$(date +%F)" >> "$GITHUB_ENV"
           mkdir -p output
           timeout 180m uv run --no-sync \
             -m crawler.cli.crawl output/ \
             -c "$CHAIN" -z false -v info
 
-      - name: Validate downloaded data
+      - name: Validate and prepare archive
         run: |
           uv run --no-sync python - <<'PY'
           import csv
           import os
+          import json
+          import hashlib
+          import zipfile
           from pathlib import Path
-          from datetime import date
 
           chain = os.environ["CHAIN"]
-          folder = Path("output") / str(date.today()) / chain
-          summary = []
+          day = os.environ["PRICE_DATE"]
+          folder = Path("output") / day / chain
+          manifest = {
+              "version": "5.0.2",
+              "chain": chain,
+              "price_date": day,
+              "files": {},
+              "production_verified": False
+          }
 
           for name in ("stores", "products", "prices"):
               path = folder / f"{name}.csv"
@@ -111,14 +93,91 @@ jobs:
               if not header or count == 0:
                   raise SystemExit(f"Empty file: {path}")
 
-              summary.append(f"| {name} | {count} |")
+              with path.open("rb") as f:
+                  sha = hashlib.file_digest(f, "sha256").hexdigest()
+
+              manifest["files"][path.name] = {
+                  "rows": count,
+                  "bytes": path.stat().st_size,
+                  "sha256": sha,
+                  "columns": header
+              }
+
               print(f"{chain}: {name} = {count}")
 
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-              f.write(f"## {chain}\n")
-              f.write("| Dataset | Rows |\n")
-              f.write("|---|---:|\n")
-              f.write("\n".join(summary) + "\n")
+          archive = Path("retailer.zip")
 
-          print("APIKON_CRAWL_VALIDATED")
+          with zipfile.ZipFile(
+              archive, "w", zipfile.ZIP_DEFLATED,
+              allowZip64=True
+          ) as z:
+              for name in manifest["files"]:
+                  z.write(folder / name, name)
+              z.writestr(
+                  "manifest.json",
+                  json.dumps(manifest, ensure_ascii=False)
+              )
+
+          with zipfile.ZipFile(archive) as z:
+              if z.testzip() is not None:
+                  raise SystemExit("ZIP integrity failure")
+
+          if archive.stat().st_size > 536870912:
+              raise SystemExit("Archive exceeds 512 MiB")
+
+          with archive.open("rb") as f:
+              sha = hashlib.file_digest(f, "sha256").hexdigest()
+
+          manifest["archive_sha256"] = sha
+          manifest["archive_bytes"] = archive.stat().st_size
+
+          Path("manifest.json").write_text(
+              json.dumps(manifest, ensure_ascii=False, indent=2),
+              encoding="utf-8"
+          )
+
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write(f"ARCHIVE_SHA={sha}\n")
+
+          print("APIKON_ARCHIVE_VALIDATED")
           PY
+
+      - name: Upload to private Cloudflare R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: "true"
+        run: |
+          set -euo pipefail
+
+          test -n "$AWS_ACCESS_KEY_ID"
+          test -n "$AWS_SECRET_ACCESS_KEY"
+          test -n "$R2_ENDPOINT"
+
+          PREFIX="national-crawler/$PRICE_DATE/$CHAIN/$ARCHIVE_SHA"
+
+          aws s3 cp retailer.zip \
+            "s3://apikon-life-prices/$PREFIX/retailer.zip" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --only-show-errors
+
+          aws s3 cp \
+            "s3://apikon-life-prices/$PREFIX/retailer.zip" \
+            verified.zip \
+            --endpoint-url "$R2_ENDPOINT" \
+            --only-show-errors
+
+          echo "$ARCHIVE_SHA  verified.zip" | sha256sum -c -
+
+          aws s3 cp manifest.json \
+            "s3://apikon-life-prices/$PREFIX/manifest.json" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --only-show-errors
+
+          echo "APIKON_R2_UPLOAD_COMPLETE"
+
+          echo "## $CHAIN" >> "$GITHUB_STEP_SUMMARY"
+          echo "R2 upload and SHA-256 verified" >> "$GITHUB_STEP_SUMMARY"
+          echo "Archive: $PREFIX/retailer.zip" >> "$GITHUB_STEP_SUMMARY"
