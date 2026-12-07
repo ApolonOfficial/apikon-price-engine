@@ -1,0 +1,303 @@
+name: APIKON Shopping Index Builder 5.3.3
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apikon-index-builder-v533
+  cancel-in-progress: false
+
+jobs:
+  index-pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Test D1 and analyze DM archive
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: "true"
+
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import json
+          import csv
+          import io
+          import hashlib
+          import zipfile
+          import subprocess
+          import tempfile
+          import urllib.request
+
+          VERSION = "5.3.3"
+          BUCKET = "apikon-life-prices"
+
+          DATABASE_ID = (
+              "be39a295-e6fa-4376-a933-18c2e889ca24"
+          )
+
+          ACCOUNT = os.environ["CLOUDFLARE_ACCOUNT_ID"]
+          TOKEN = os.environ["CLOUDFLARE_API_TOKEN"]
+          ENDPOINT = os.environ["R2_ENDPOINT"]
+
+          def require(condition, reason):
+              if not condition:
+                  raise RuntimeError(reason)
+
+          require(bool(TOKEN), "MISSING_API_TOKEN")
+
+          require(
+              bool(re.fullmatch(r"[a-f0-9]{32}", ACCOUNT)),
+              "INVALID_ACCOUNT_ID"
+          )
+
+          def d1(sql):
+              url = (
+                  "https://api.cloudflare.com/client/v4/"
+                  f"accounts/{ACCOUNT}/d1/database/"
+                  f"{DATABASE_ID}/query"
+              )
+
+              request = urllib.request.Request(
+                  url,
+                  data=json.dumps({
+                      "sql": sql
+                  }).encode(),
+                  headers={
+                      "Authorization": f"Bearer {TOKEN}",
+                      "Content-Type": "application/json"
+                  },
+                  method="POST"
+              )
+
+              with urllib.request.urlopen(
+                  request, timeout=30
+              ) as response:
+                  data = json.load(response)
+
+              require(
+                  data.get("success") is True,
+                  "D1_REQUEST_FAILED"
+              )
+
+              result = data["result"][0]
+
+              require(
+                  result.get("success") is True,
+                  "D1_QUERY_FAILED"
+              )
+
+              return result.get("results", [])
+
+          def aws(*args):
+              return subprocess.check_output(
+                  [
+                      "aws",
+                      *args,
+                      "--endpoint-url",
+                      ENDPOINT
+                  ],
+                  timeout=300
+              )
+
+          print("APIKON INDEX BUILDER", VERSION)
+
+          status = d1(
+              "SELECT version, status, production_enabled "
+              "FROM shopping_engine_status WHERE id = 1"
+          )
+
+          require(bool(status), "D1_STATUS_MISSING")
+
+          require(
+              status[0]["production_enabled"] == 0,
+              "PRODUCTION_MUST_BE_DISABLED"
+          )
+
+          print("D1_CONNECTION: OK")
+          print("D1_STATUS:", json.dumps(status))
+
+          objects = json.loads(aws(
+              "s3api",
+              "list-objects-v2",
+              "--bucket", BUCKET,
+              "--prefix", "national-crawler/",
+              "--output", "json"
+          ))
+
+          candidates = []
+
+          for obj in objects.get("Contents", []):
+              key = obj["Key"]
+
+              match = re.fullmatch(
+                  r"national-crawler/(\d{4}-\d{2}-\d{2})/"
+                  r"dm/([a-f0-9]{64})/retailer.zip",
+                  key
+              )
+
+              if match:
+                  candidates.append({
+                      "key": key,
+                      "date": match.group(1),
+                      "sha256": match.group(2),
+                      "size": obj["Size"]
+                  })
+
+          require(bool(candidates), "DM_ARCHIVE_NOT_FOUND")
+
+          candidates.sort(
+              key=lambda x: (x["date"], x["key"]),
+              reverse=True
+          )
+
+          archive = candidates[0]
+
+          print("R2_CONNECTION: OK")
+          print("DM_ARCHIVES_FOUND:", len(candidates))
+          print("ARCHIVE_DATE:", archive["date"])
+          print("ARCHIVE_BYTES:", archive["size"])
+
+          require(
+              archive["size"] <= 20 * 1024**2,
+              "PILOT_ARCHIVE_TOO_LARGE"
+          )
+
+          with tempfile.TemporaryDirectory() as tmp:
+              path = os.path.join(tmp, "retailer.zip")
+
+              aws(
+                  "s3", "cp",
+                  f"s3://{BUCKET}/{archive['key']}",
+                  path,
+                  "--only-show-errors"
+              )
+
+              with open(path, "rb") as f:
+                  raw = f.read()
+
+              require(
+                  len(raw) == archive["size"],
+                  "ARCHIVE_SIZE_MISMATCH"
+              )
+
+              require(
+                  hashlib.sha256(raw).hexdigest()
+                  == archive["sha256"],
+                  "ARCHIVE_SHA_MISMATCH"
+              )
+
+              print("ARCHIVE_SHA256: VERIFIED")
+
+              with zipfile.ZipFile(path) as z:
+                  require(
+                      set(z.namelist()) == {
+                          "manifest.json",
+                          "stores.csv",
+                          "products.csv",
+                          "prices.csv"
+                      } and len(z.namelist()) == 4,
+                      "INVALID_ARCHIVE_FILES"
+                  )
+
+                  require(
+                      sum(x.file_size for x in z.infolist())
+                      <= 100 * 1024**2,
+                      "PILOT_UNPACKED_SIZE_LIMIT"
+                  )
+
+                  require(
+                      z.getinfo("manifest.json").file_size
+                      <= 65536,
+                      "MANIFEST_SIZE_LIMIT"
+                  )
+
+                  manifest = json.loads(
+                      z.read("manifest.json")
+                  )
+
+                  require(
+                      manifest["chain"] == "dm",
+                      "CHAIN_MISMATCH"
+                  )
+
+                  require(
+                      manifest["price_date"] == archive["date"],
+                      "DATE_MISMATCH"
+                  )
+
+                  for name in [
+                      "stores.csv",
+                      "products.csv",
+                      "prices.csv"
+                  ]:
+                      content = z.read(name)
+                      info = manifest["files"][name]
+
+                      require(
+                          len(content) == info["bytes"],
+                          "CSV_SIZE_MISMATCH"
+                      )
+
+                      require(
+                          hashlib.sha256(content).hexdigest()
+                          == info["sha256"],
+                          "CSV_SHA_MISMATCH"
+                      )
+
+                      reader = csv.DictReader(
+                          io.StringIO(
+                              content.decode("utf-8-sig"),
+                              newline=""
+                          ),
+                          strict=True
+                      )
+
+                      require(
+                          reader.fieldnames == info["columns"],
+                          "CSV_HEADER_MISMATCH"
+                      )
+
+                      count = 0
+
+                      for row in reader:
+                          require(
+                              None not in row
+                              and None not in row.values(),
+                              "INVALID_CSV_ROW"
+                          )
+                          count += 1
+
+                      require(
+                          count == info["rows"],
+                          "CSV_COUNT_MISMATCH"
+                      )
+
+                      print("========================")
+                      print("DATASET:", name)
+                      print("COLUMNS:", json.dumps(
+                          reader.fieldnames,
+                          ensure_ascii=False
+                      ))
+                      print("ROWS:", count)
+                      print("VERIFIED: TRUE")
+
+          print("========================")
+          print("APIKON INDEX PILOT COMPLETE")
+          print("D1_CONNECTION: OK")
+          print("R2_CONNECTION: OK")
+          print("ARCHIVE_VERIFIED: TRUE")
+          print("D1_MODIFIED: FALSE")
+          print("SUPABASE_MODIFIED: FALSE")
+          print("PRODUCTION_ENABLED: FALSE")
+          PY
