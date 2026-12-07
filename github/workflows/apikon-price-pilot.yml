@@ -1,0 +1,65 @@
+name: APIKON Price Engine - pilot
+
+on:
+  workflow_dispatch:
+    inputs:
+      chain:
+        description: "Choose retailer for test run"
+        required: true
+        default: "dm"
+        type: choice
+        options:
+          - dm
+          - eurospin
+          - konzum
+          - spar
+          - lidl
+          - kaufland
+          - tommy
+          - studenac
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apikon-price-pilot
+  cancel-in-progress: false
+
+jobs:
+  pilot:
+    name: Crawl one retailer (test only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: "1"
+      TZ: Europe/Zagreb
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - name: Install dependencies
+        run: uv sync --frozen
+      - name: List available retail chains
+        run: uv run --no-sync -m crawler.cli.crawl --list
+      - name: Crawl selected retailer
+        shell: bash
+        env:
+          PILOT_CHAIN: ${{ inputs.chain }}
+        run: |
+          set -euo pipefail
+          mkdir -p output
+          timeout 25m uv run --no-sync -m crawler.cli.crawl output/ -c "$PILOT_CHAIN" -z false -v info
+      - name: Show generated file counts
+        if: always()
+        shell: bash
+        run: |
+          echo 'CSV files:'
+          find output -type f -name '*.csv' -printf '%p %s bytes\n' 2>/dev/null | head -40 || true
+          echo 'No data is imported to production by this pilot.'
