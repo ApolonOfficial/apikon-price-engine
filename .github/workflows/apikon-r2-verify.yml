@@ -1,0 +1,276 @@
+name: APIKON R2 Archive Verification 5.3.0
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Verify R2 archives
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: "true"
+
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import json
+          import csv
+          import io
+          import hashlib
+          import zipfile
+          import subprocess
+          import tempfile
+
+          BUCKET = "apikon-life-prices"
+          ENDPOINT = os.environ["R2_ENDPOINT"]
+
+          def aws(*args):
+              return subprocess.check_output(
+                  ["aws", *args,
+                   "--endpoint-url", ENDPOINT],
+                  timeout=1800
+              )
+
+          def require(condition, reason):
+              if not condition:
+                  raise RuntimeError(reason)
+
+          def digest(stream):
+              h = hashlib.sha256()
+              size = 0
+              while True:
+                  chunk = stream.read(1024 * 1024)
+                  if not chunk:
+                      break
+                  h.update(chunk)
+                  size += len(chunk)
+              return h.hexdigest(), size
+
+          result = json.loads(aws(
+              "s3api", "list-objects-v2",
+              "--bucket", BUCKET,
+              "--prefix", "national-crawler/",
+              "--output", "json"
+          ))
+
+          objects = result.get("Contents", [])
+          keys = [
+              x["Key"] for x in objects
+              if x["Key"].endswith("/retailer.zip")
+          ]
+
+          require(bool(keys), "NO_ARCHIVES")
+
+          verified = []
+          failed = []
+          total_prices = 0
+          total_bytes = 0
+
+          print("ARCHIVES_FOUND:", len(keys))
+
+          for key in sorted(keys):
+              try:
+                  match = re.fullmatch(
+                      r"national-crawler/(\d{4}-\d{2}-\d{2})/"
+                      r"([a-z0-9_-]+)/([a-f0-9]{64})/retailer.zip",
+                      key
+                  )
+
+                  require(match, "INVALID_KEY")
+                  day, chain, expected_sha = match.groups()
+
+                  with tempfile.TemporaryDirectory() as tmp:
+                      path = os.path.join(tmp, "retailer.zip")
+
+                      aws(
+                          "s3", "cp",
+                          f"s3://{BUCKET}/{key}",
+                          path,
+                          "--only-show-errors"
+                      )
+
+                      with open(path, "rb") as f:
+                          sha, size = digest(f)
+
+                      require(sha == expected_sha, "SHA_MISMATCH")
+
+                      meta = json.loads(aws(
+                          "s3api", "head-object",
+                          "--bucket", BUCKET,
+                          "--key", key
+                      ))
+
+                      require(
+                          size == meta["ContentLength"],
+                          "SIZE_MISMATCH"
+                      )
+
+                      with zipfile.ZipFile(path) as z:
+                          expected = {
+                              "manifest.json",
+                              "stores.csv",
+                              "products.csv",
+                              "prices.csv"
+                          }
+
+                          require(
+                              set(z.namelist()) == expected
+                              and len(z.namelist()) == 4,
+                              "ZIP_FILES_INVALID"
+                          )
+
+                          require(
+                              sum(x.file_size for x in z.infolist())
+                              <= 2 * 1024**3,
+                              "ZIP_SIZE_LIMIT"
+                          )
+
+                          require(
+                              z.getinfo("manifest.json").file_size
+                              <= 65536,
+                              "MANIFEST_SIZE_LIMIT"
+                          )
+
+                          manifest = json.loads(
+                              z.read("manifest.json")
+                          )
+
+                          require(
+                              manifest["chain"] == chain,
+                              "CHAIN_MISMATCH"
+                          )
+
+                          require(
+                              manifest["price_date"] == day,
+                              "DATE_MISMATCH"
+                          )
+
+                          counts = {}
+
+                          for name in (
+                              "stores.csv",
+                              "products.csv",
+                              "prices.csv"
+                          ):
+                              info = manifest["files"][name]
+
+                              with z.open(name) as f:
+                                  file_sha, file_size = digest(f)
+
+                              require(
+                                  file_sha == info["sha256"],
+                                  "CSV_SHA_MISMATCH"
+                              )
+
+                              require(
+                                  file_size == info["bytes"],
+                                  "CSV_SIZE_MISMATCH"
+                              )
+
+                              with z.open(name) as raw:
+                                  with io.TextIOWrapper(
+                                      raw,
+                                      encoding="utf-8-sig",
+                                      newline=""
+                                  ) as f:
+                                      reader = csv.DictReader(
+                                          f, strict=True
+                                      )
+
+                                      require(
+                                          reader.fieldnames
+                                          == info["columns"],
+                                          "CSV_HEADER_MISMATCH"
+                                      )
+
+                                      count = 0
+                                      for row in reader:
+                                          require(
+                                              None not in row
+                                              and None not in row.values(),
+                                              "CSV_ROW_INVALID"
+                                          )
+                                          count += 1
+
+                              require(
+                                  count == info["rows"],
+                                  "CSV_COUNT_MISMATCH"
+                              )
+
+                              counts[name] = count
+
+                      prices = counts["prices.csv"]
+                      total_prices += prices
+                      total_bytes += size
+
+                      verified.append({
+                          "chain": chain,
+                          "date": day,
+                          "storage_key": key,
+                          "sha256": sha,
+                          "bytes": size,
+                          "prices": prices
+                      })
+
+                      print(
+                          "VERIFIED", chain, day,
+                          "PRICES:", prices,
+                          flush=True
+                      )
+
+              except Exception as e:
+                  failed.append({
+                      "key": key,
+                      "error": type(e).__name__
+                  })
+
+                  print(
+                      "FAILED", key,
+                      type(e).__name__,
+                      flush=True
+                  )
+
+          report = {
+              "archives_found": len(keys),
+              "verified_archives": len(verified),
+              "failed_archives": len(failed),
+              "total_prices": total_prices,
+              "total_bytes": total_bytes,
+              "verified": verified,
+              "failed": failed
+          }
+
+          with open("verification-report.json", "w") as f:
+              json.dump(report, f, indent=2)
+
+          print("==============================")
+          print("APIKON R2 VERIFICATION 5.3.0")
+          print("VERIFIED_ARCHIVES:", len(verified))
+          print("FAILED_ARCHIVES:", len(failed))
+          print("TOTAL_PRICES:", total_prices)
+          print("TOTAL_BYTES:", total_bytes)
+          print("DATABASE_MODIFIED: FALSE")
+          print("==============================")
+
+          if failed:
+              raise SystemExit(1)
+          PY
+
+      - name: Save verification report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apikon-r2-verification-report
+          path: verification-report.json
+          retention-days: 7
