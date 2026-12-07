@@ -1,0 +1,617 @@
+name: APIKON National Storage Engine 5.3.8
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apikon-national-storage-v538
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    outputs:
+      archives: ${{ steps.discover.outputs.archives }}
+
+    steps:
+      - name: Discover national archives
+        id: discover
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: "true"
+
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import json
+          import subprocess
+
+          bucket = "apikon-life-prices"
+
+          result = subprocess.check_output([
+              "aws", "s3api", "list-objects-v2",
+              "--bucket", bucket,
+              "--prefix", "national-crawler/",
+              "--endpoint-url", os.environ["R2_ENDPOINT"]
+          ], timeout=300)
+
+          objects = json.loads(result).get("Contents", [])
+          archives = []
+
+          for obj in objects:
+              key = obj["Key"]
+
+              match = re.fullmatch(
+                  r"national-crawler/(\d{4}-\d{2}-\d{2})/"
+                  r"([a-z0-9_-]+)/([a-f0-9]{64})/retailer\.zip",
+                  key
+              )
+
+              if not match:
+                  continue
+
+              date, chain, sha = match.groups()
+
+              if date != "2026-12-07":
+                  continue
+
+              archives.append({
+                  "chain": chain,
+                  "date": date,
+                  "sha": sha,
+                  "key": key,
+                  "bytes": obj["Size"]
+              })
+
+          if not archives or len(archives) > 100:
+              raise RuntimeError("INVALID_ARCHIVE_COUNT")
+
+          archives.sort(key=lambda x: (x["chain"], x["sha"]))
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(
+                  "archives=" +
+                  json.dumps(archives, separators=(",", ":")) +
+                  "\n"
+              )
+
+          print("ARCHIVES_FOUND:", len(archives))
+          print("RETAILERS_FOUND:", len({
+              x["chain"] for x in archives
+          }))
+
+          for archive in archives:
+              print(archive["chain"], archive["bytes"])
+
+          PY
+
+  build:
+    needs: discover
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        archive: ${{ fromJSON(needs.discover.outputs.archives) }}
+
+    steps:
+      - name: Build compressed retailer dataset
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: "true"
+          CHAIN: ${{ matrix.archive.chain }}
+          PRICE_DATE: ${{ matrix.archive.date }}
+          SOURCE_SHA: ${{ matrix.archive.sha }}
+          SOURCE_KEY: ${{ matrix.archive.key }}
+          SOURCE_BYTES: ${{ matrix.archive.bytes }}
+
+        run: |
+          python3 -u - <<'PY'
+          import os
+          import csv
+          import io
+          import re
+          import json
+          import gzip
+          import hashlib
+          import zipfile
+          import tempfile
+          import subprocess
+          import unicodedata
+          from decimal import Decimal, InvalidOperation
+
+          VERSION = "5.3.8"
+          BUCKET = "apikon-life-prices"
+          ENDPOINT = os.environ["R2_ENDPOINT"]
+          CHAIN = os.environ["CHAIN"]
+          DATE = os.environ["PRICE_DATE"]
+          SHA = os.environ["SOURCE_SHA"]
+          SOURCE = os.environ["SOURCE_KEY"]
+          SOURCE_BYTES = int(os.environ["SOURCE_BYTES"])
+
+          PREFIX = f"national-index/v538/{DATE}/{CHAIN}/{SHA}/"
+
+          SHARDS = 256
+          MAX_ARCHIVE = 512 * 1024**2
+          MAX_UNPACKED = 2 * 1024**3
+
+          def require(condition, reason):
+              if not condition:
+                  raise RuntimeError(reason)
+
+          def aws(*args):
+              return subprocess.check_output([
+                  "aws", *args,
+                  "--endpoint-url", ENDPOINT
+              ], timeout=600)
+
+          def digest(data):
+              return hashlib.sha256(data).hexdigest()
+
+          def file_digest(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1048576), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def encode(value):
+              return json.dumps(
+                  value,
+                  ensure_ascii=False,
+                  separators=(",", ":"),
+                  allow_nan=False
+              ).encode("utf-8")
+
+          def normalize(value):
+              value = unicodedata.normalize(
+                  "NFKD", str(value or "").casefold()
+              )
+              value = "".join(
+                  c for c in value
+                  if not unicodedata.combining(c)
+              ).replace("đ", "d")
+
+              return " ".join(
+                  re.findall(r"[^\W_]+", value)
+              )
+
+          def barcode(value):
+              value = str(value or "").strip()
+
+              if not re.fullmatch(
+                  r"(?:[0-9]{8}|[0-9]{12}|[0-9]{13}|[0-9]{14})",
+                  value
+              ):
+                  return None
+
+              if not int(value):
+                  return None
+
+              total = sum(
+                  int(c) * (3 if i % 2 == 0 else 1)
+                  for i, c in enumerate(reversed(value[:-1]))
+              )
+
+              if (10 - total % 10) % 10 != int(value[-1]):
+                  return None
+
+              return value.zfill(14)
+
+          def money(value):
+              try:
+                  n = Decimal(
+                      str(value or "").strip().replace(",", ".")
+                  )
+                  if not n.is_finite() or n < 0 or n > 1000000:
+                      return None
+                  return format(n, "f")
+              except InvalidOperation:
+                  return None
+
+          def availability(value):
+              value = str(value or "").strip().lower()
+
+              if value in ("true", "1", "yes", "da"):
+                  return True
+
+              if value in ("false", "0", "no", "ne"):
+                  return False
+
+              return None
+
+          def upload(path, key, tmp):
+              checksum = file_digest(path)
+              size = os.path.getsize(path)
+
+              aws(
+                  "s3", "cp", path,
+                  f"s3://{BUCKET}/{key}",
+                  "--only-show-errors"
+              )
+
+              check = os.path.join(tmp, "verify.download")
+
+              aws(
+                  "s3", "cp",
+                  f"s3://{BUCKET}/{key}", check,
+                  "--only-show-errors"
+              )
+
+              require(
+                  file_digest(check) == checksum,
+                  "UPLOAD_CHECKSUM_FAILED"
+              )
+
+              os.remove(check)
+
+              return {
+                  "key": key,
+                  "bytes": size,
+                  "sha256": checksum
+              }
+
+          require(
+              SOURCE ==
+              f"national-crawler/{DATE}/{CHAIN}/{SHA}/retailer.zip",
+              "INVALID_SOURCE_KEY"
+          )
+
+          require(
+              0 < SOURCE_BYTES <= MAX_ARCHIVE,
+              "INVALID_ARCHIVE_SIZE"
+          )
+
+          print("PROCESSING:", CHAIN, DATE, SHA)
+
+          with tempfile.TemporaryDirectory() as tmp:
+
+              archive = os.path.join(tmp, "retailer.zip")
+
+              aws(
+                  "s3", "cp",
+                  f"s3://{BUCKET}/{SOURCE}",
+                  archive,
+                  "--only-show-errors"
+              )
+
+              require(
+                  os.path.getsize(archive) == SOURCE_BYTES,
+                  "ARCHIVE_SIZE_MISMATCH"
+              )
+
+              require(
+                  file_digest(archive) == SHA,
+                  "ARCHIVE_SHA_MISMATCH"
+              )
+
+              with zipfile.ZipFile(archive) as z:
+
+                  require(
+                      set(z.namelist()) == {
+                          "manifest.json",
+                          "stores.csv",
+                          "products.csv",
+                          "prices.csv"
+                      } and len(z.namelist()) == 4,
+                      "INVALID_ARCHIVE_STRUCTURE"
+                  )
+
+                  require(
+                      sum(x.file_size for x in z.infolist())
+                      <= MAX_UNPACKED,
+                      "UNPACKED_SIZE_LIMIT"
+                  )
+
+                  require(
+                      z.getinfo("manifest.json").file_size <= 65536,
+                      "MANIFEST_SIZE_LIMIT"
+                  )
+
+                  manifest = json.loads(z.read("manifest.json"))
+
+                  require(
+                      manifest["chain"] == CHAIN and
+                      manifest["price_date"] == DATE,
+                      "MANIFEST_MISMATCH"
+                  )
+
+                  for name in (
+                      "stores.csv", "products.csv", "prices.csv"
+                  ):
+                      target = os.path.join(tmp, name)
+                      h = hashlib.sha256()
+                      size = 0
+
+                      with z.open(name) as src, open(target, "wb") as out:
+                          for chunk in iter(
+                              lambda: src.read(1048576), b""
+                          ):
+                              h.update(chunk)
+                              size += len(chunk)
+                              out.write(chunk)
+
+                      info = manifest["files"][name]
+
+                      require(
+                          h.hexdigest() == info["sha256"] and
+                          size == info["bytes"],
+                          "CSV_INTEGRITY_ERROR"
+                      )
+
+              def rows(name):
+                  info = manifest["files"][name]
+                  count = 0
+
+                  with open(
+                      os.path.join(tmp, name),
+                      encoding="utf-8-sig",
+                      newline=""
+                  ) as f:
+                      reader = csv.DictReader(f, strict=True)
+
+                      require(
+                          reader.fieldnames == info["columns"],
+                          "CSV_HEADER_MISMATCH"
+                      )
+
+                      for row in reader:
+                          require(
+                              None not in row and
+                              None not in row.values(),
+                              "INVALID_CSV_ROW"
+                          )
+
+                          count += 1
+                          yield row
+
+                  require(
+                      count == info["rows"],
+                      "CSV_COUNT_MISMATCH"
+                  )
+
+                  print("VERIFIED:", name, count)
+
+              products = {}
+
+              for row in rows("products.csv"):
+                  pid = row["product_id"].strip()
+
+                  require(
+                      bool(pid) and len(pid) <= 128 and
+                      pid not in products,
+                      "INVALID_PRODUCT_ID"
+                  )
+
+                  name = row["name"].strip()
+
+                  products[pid] = {
+                      "id": f"{CHAIN}:{pid}",
+                      "name": name,
+                      "search_name": normalize(name),
+                      "barcode": barcode(row.get("barcode")),
+                      "brand": row.get("brand") or None,
+                      "category": row.get("category") or None,
+                      "unit": row.get("unit") or None,
+                      "quantity": row.get("quantity") or None
+                  }
+
+              stores = {}
+
+              for row in rows("stores.csv"):
+                  sid = row["store_id"].strip()
+
+                  require(
+                      bool(sid) and sid not in stores,
+                      "INVALID_STORE_ID"
+                  )
+
+                  stores[sid] = row
+
+              product_path = os.path.join(tmp, "products.jsonl.gz")
+
+              with gzip.open(product_path, "wb", compresslevel=6) as f:
+                  for product in products.values():
+                      f.write(encode(product) + b"\n")
+
+              store_path = os.path.join(tmp, "stores.json.gz")
+
+              with gzip.open(store_path, "wb", compresslevel=6) as f:
+                  f.write(encode(stores))
+
+              handles = {}
+              counts = {}
+              accepted = 0
+              rejected = 0
+              total = 0
+
+              try:
+                  for row in rows("prices.csv"):
+                      total += 1
+
+                      pid = row["product_id"].strip()
+                      sid = row["store_id"].strip()
+                      price = money(row["price"])
+
+                      if (
+                          pid not in products or
+                          sid not in stores or
+                          price is None or
+                          Decimal(price) <= 0
+                      ):
+                          rejected += 1
+                          continue
+
+                      product_id = f"{CHAIN}:{pid}"
+
+                      shard = digest(
+                          product_id.encode("utf-8")
+                      )[:2]
+
+                      if shard not in handles:
+                          handles[shard] = gzip.open(
+                              os.path.join(tmp, shard + ".jsonl.gz"),
+                              "wb",
+                              compresslevel=6
+                          )
+                          counts[shard] = 0
+
+                      offer = [
+                          product_id,
+                          sid,
+                          price,
+                          money(row.get("unit_price")),
+                          money(row.get("best_price_30")),
+                          money(row.get("anchor_price")),
+                          money(row.get("special_price")),
+                          row.get("special_sale_type") or None,
+                          row.get("anchor_price_date") or None,
+                          availability(row.get("available"))
+                      ]
+
+                      handles[shard].write(
+                          encode(offer) + b"\n"
+                      )
+
+                      counts[shard] += 1
+                      accepted += 1
+
+                      if total % 500000 == 0:
+                          print("ROWS_PROCESSED:", total)
+
+              finally:
+                  for handle in handles.values():
+                      handle.close()
+
+              require(
+                  total == accepted + rejected,
+                  "PRICE_ACCOUNTING_ERROR"
+              )
+
+              require(accepted > 0, "NO_VALID_PRICES")
+
+              report = []
+              total_bytes = 0
+
+              for shard in sorted(counts):
+                  path = os.path.join(tmp, shard + ".jsonl.gz")
+
+                  with gzip.open(path, "rb") as f:
+                      actual_count = sum(1 for line in f)
+
+                  require(
+                      actual_count == counts[shard],
+                      "SHARD_COUNT_MISMATCH"
+                  )
+
+                  meta = upload(
+                      path,
+                      PREFIX + "prices/" + shard + ".jsonl.gz",
+                      tmp
+                  )
+
+                  meta["shard"] = shard
+                  meta["rows"] = counts[shard]
+
+                  report.append(meta)
+                  total_bytes += meta["bytes"]
+
+                  if len(report) % 32 == 0:
+                      print("SHARDS_VERIFIED:", len(report))
+
+              product_meta = upload(
+                  product_path,
+                  PREFIX + "products.jsonl.gz",
+                  tmp
+              )
+
+              store_meta = upload(
+                  store_path,
+                  PREFIX + "stores.json.gz",
+                  tmp
+              )
+
+              total_bytes += (
+                  product_meta["bytes"] + store_meta["bytes"]
+              )
+
+              require(
+                  sum(x["rows"] for x in report) == accepted,
+                  "EXPORT_COUNT_MISMATCH"
+              )
+
+              result = {
+                  "version": VERSION,
+                  "status": "storage_ready",
+                  "chain": CHAIN,
+                  "price_date": DATE,
+                  "source_sha256": SHA,
+                  "source_key": SOURCE,
+                  "currency": "EUR",
+                  "compression": "gzip",
+                  "hash_algorithm": "sha256-first-2-hex",
+                  "products_count": len(products),
+                  "stores_count": len(stores),
+                  "source_prices": total,
+                  "prices_count": accepted,
+                  "rejected_count": rejected,
+                  "duplicates_checked": False,
+                  "total_bytes": total_bytes,
+                  "products": product_meta,
+                  "stores": store_meta,
+                  "price_columns": [
+                      "product_id",
+                      "store_id",
+                      "price",
+                      "unit_price",
+                      "best_price_30",
+                      "anchor_price",
+                      "special_price",
+                      "special_sale_type",
+                      "anchor_price_date",
+                      "available"
+                  ],
+                  "blocks": report,
+                  "production_enabled": False,
+                  "production_verified": False
+              }
+
+              manifest_path = os.path.join(tmp, "manifest.json")
+
+              with open(manifest_path, "wb") as f:
+                  f.write(encode(result))
+
+              upload(
+                  manifest_path,
+                  PREFIX + "manifest.json",
+                  tmp
+              )
+
+              print("==============================")
+              print("APIKON NATIONAL STORAGE COMPLETE")
+              print("CHAIN:", CHAIN)
+              print("PRODUCTS:", len(products))
+              print("STORES:", len(stores))
+              print("PRICES_EXPORTED:", accepted)
+              print("PRICES_REJECTED:", rejected)
+              print("SHARDS_VERIFIED:", len(report))
+              print("COMPRESSED_BYTES:", total_bytes)
+              print("MANIFEST_VERIFIED: TRUE")
+              print("D1_MODIFIED: FALSE")
+              print("SUPABASE_MODIFIED: FALSE")
+              print("PRODUCTION_ENABLED: FALSE")
+          PY
