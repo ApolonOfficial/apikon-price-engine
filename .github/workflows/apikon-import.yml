@@ -321,7 +321,7 @@ jobs:
 
                                       batch.append(row)
 
-                                      if len(batch) == 250:
+                                      if len(batch) == 1000:
                                           send_batch(job, dataset, offset, batch)
                                           offset += len(batch)
                                           batch = []
