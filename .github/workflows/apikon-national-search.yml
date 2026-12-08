@@ -1,0 +1,549 @@
+name: APIKON National Search Engine 5.4.0.1
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apikon-national-search-v5401
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+      AWS_DEFAULT_REGION: auto
+      AWS_EC2_METADATA_DISABLED: "true"
+
+    steps:
+      - name: Build national product index
+        run: |
+          python3 -u - <<'PY'
+          import os
+          import re
+          import json
+          import gzip
+          import hashlib
+          import sqlite3
+          import tempfile
+          import subprocess
+          import unicodedata
+          from pathlib import Path
+
+          VERSION = "5.4.0.1"
+          BUCKET = "apikon-life-prices"
+          DATE = "2026-12-07"
+          ENDPOINT = os.environ["R2_ENDPOINT"]
+
+          SOURCE = f"national-index/v538/{DATE}/"
+          TARGET = f"national-search/v5401/{DATE}/"
+
+          MAX_SOURCE_BYTES = 64 * 1024**2
+          MAX_BLOCK_BYTES = 2 * 1024**2
+          MAX_TOTAL_BYTES = 512 * 1024**2
+
+          def aws(*args):
+              return subprocess.check_output(
+                  ["aws", *args,
+                   "--endpoint-url", ENDPOINT],
+                  timeout=300
+              )
+
+          def sha(data):
+              return hashlib.sha256(data).hexdigest()
+
+          def normalize(value):
+              value = unicodedata.normalize(
+                  "NFKD", str(value or "").casefold()
+              )
+              value = "".join(
+                  c for c in value
+                  if not unicodedata.combining(c)
+              )
+              value = value.replace("đ", "d")
+              return " ".join(
+                  re.findall(r"[^\W_]+", value)
+              )
+
+          def barcode(value):
+              value = str(value or "").strip()
+
+              if not re.fullmatch(
+                  r"[0-9]{8}|[0-9]{12}|"
+                  r"[0-9]{13}|[0-9]{14}", value
+              ):
+                  return None
+
+              total = sum(
+                  int(c) * (3 if i % 2 == 0 else 1)
+                  for i, c in enumerate(
+                      reversed(value[:-1])
+                  )
+              )
+
+              if (10 - total % 10) % 10 != int(value[-1]):
+                  return None
+
+              return value.zfill(14)
+
+          def read_object(key, limit, expected=None):
+              head = json.loads(aws(
+                  "s3api", "head-object",
+                  "--bucket", BUCKET,
+                  "--key", key
+              ))
+
+              size = head["ContentLength"]
+
+              if size < 1 or size > limit:
+                  raise RuntimeError("INVALID_OBJECT_SIZE")
+
+              data = aws(
+                  "s3", "cp",
+                  f"s3://{BUCKET}/{key}",
+                  "-", "--only-show-errors"
+              )
+
+              if len(data) != size:
+                  raise RuntimeError("SIZE_MISMATCH")
+
+              if expected and sha(data) != expected:
+                  raise RuntimeError("SHA256_MISMATCH")
+
+              return data
+
+          def encode(value):
+              return json.dumps(
+                  value,
+                  ensure_ascii=False,
+                  separators=(",", ":")
+              ).encode("utf-8")
+
+          uploaded_bytes = 0
+
+          with tempfile.TemporaryDirectory() as temp:
+              root = Path(temp)
+              db = sqlite3.connect(root / "index.sqlite")
+
+              db.executescript("""
+              CREATE TABLE products (
+                  id TEXT PRIMARY KEY,
+                  chain TEXT NOT NULL,
+                  barcode TEXT,
+                  name TEXT NOT NULL,
+                  search_name TEXT NOT NULL,
+                  payload TEXT NOT NULL
+              );
+
+              CREATE TABLE tokens (
+                  token TEXT NOT NULL,
+                  product_id TEXT NOT NULL,
+                  PRIMARY KEY(token, product_id)
+              ) WITHOUT ROWID;
+
+              CREATE INDEX idx_products_barcode
+              ON products(barcode);
+              """)
+
+              def upload(key, data):
+                  global uploaded_bytes
+
+                  uploaded_bytes += len(data)
+
+                  if uploaded_bytes > MAX_TOTAL_BYTES:
+                      raise RuntimeError(
+                          "STORAGE_BUDGET_EXCEEDED"
+                      )
+
+                  path = root / "upload.bin"
+                  path.write_bytes(data)
+
+                  aws(
+                      "s3", "cp", str(path),
+                      f"s3://{BUCKET}/{key}",
+                      "--only-show-errors"
+                  )
+
+                  verified = read_object(
+                      key,
+                      len(data),
+                      sha(data)
+                  )
+
+                  if verified != data:
+                      raise RuntimeError("UPLOAD_MISMATCH")
+
+                  return {
+                      "key": key,
+                      "bytes": len(data),
+                      "sha256": sha(data)
+                  }
+
+              result = json.loads(aws(
+                  "s3api", "list-objects-v2",
+                  "--bucket", BUCKET,
+                  "--prefix", SOURCE
+              ))
+
+              manifests = {}
+
+              for item in result.get("Contents", []):
+                  key = item["Key"]
+
+                  match = re.fullmatch(
+                      re.escape(SOURCE)
+                      + r"([a-z0-9_-]+)/"
+                      + r"([a-f0-9]{64})/manifest\.json",
+                      key
+                  )
+
+                  if not match:
+                      continue
+
+                  chain, revision = match.groups()
+
+                  data = json.loads(read_object(
+                      key, 1024**2
+                  ))
+
+                  if not (
+                      data["version"] == "5.3.8"
+                      and data["status"] == "storage_ready"
+                      and data["chain"] == chain
+                      and data["price_date"] == DATE
+                      and data["source_sha256"] == revision
+                      and data["production_enabled"] is False
+                  ):
+                      raise RuntimeError("INVALID_MANIFEST")
+
+                  manifests.setdefault(chain, []).append(
+                      (revision, data)
+                  )
+
+              if len(manifests) != 35:
+                  raise RuntimeError("RETAILER_COUNT_MISMATCH")
+
+              if sum(map(len, manifests.values())) != 36:
+                  raise RuntimeError("ARCHIVE_COUNT_MISMATCH")
+
+              selected = {}
+              total_products = 0
+
+              for chain, revisions in sorted(
+                  manifests.items()
+              ):
+                  revisions.sort(key=lambda x: x[0])
+
+                  # Multiple revisions must have identical
+                  # product, store and price block content.
+
+                  signatures = set()
+
+                  for revision, manifest in revisions:
+                      signature = (
+                          manifest["products"]["sha256"],
+                          manifest["stores"]["sha256"],
+                          tuple(sorted(
+                              (
+                                  block["shard"],
+                                  block["sha256"],
+                                  block["rows"]
+                              )
+                              for block in manifest["blocks"]
+                          ))
+                      )
+
+                      signatures.add(signature)
+
+                  if len(signatures) != 1:
+                      raise RuntimeError(
+                          f"REVISION_CONFLICT:{chain}"
+                      )
+
+                  revision, manifest = revisions[0]
+                  meta = manifest["products"]
+
+                  prefix = (
+                      f"{SOURCE}{chain}/{revision}/"
+                  )
+
+                  if meta["key"] != (
+                      prefix + "products.jsonl.gz"
+                  ):
+                      raise RuntimeError("INVALID_PRODUCT_KEY")
+
+                  compressed = read_object(
+                      meta["key"],
+                      MAX_SOURCE_BYTES,
+                      meta["sha256"]
+                  )
+
+                  if len(compressed) != meta["bytes"]:
+                      raise RuntimeError("PRODUCT_SIZE_MISMATCH")
+
+                  path = root / "products.gz"
+                  path.write_bytes(compressed)
+
+                  count = 0
+
+                  with gzip.open(
+                      path, "rt", encoding="utf-8"
+                  ) as stream:
+
+                      for line in stream:
+                          if len(line) > 65536:
+                              raise RuntimeError(
+                                  "PRODUCT_LINE_TOO_LARGE"
+                              )
+
+                          p = json.loads(line)
+
+                          pid = str(p.get("id", ""))
+                          name = str(p.get("name", "")).strip()
+
+                          if not pid.startswith(chain + ":"):
+                              raise RuntimeError(
+                                  "INVALID_PRODUCT_ID"
+                              )
+
+                          if not name or len(pid) > 256:
+                              raise RuntimeError(
+                                  "INVALID_PRODUCT_RECORD"
+                              )
+
+                          gtin = barcode(p.get("barcode"))
+                          brand = str(p.get("brand") or "")
+
+                          search_name = normalize(
+                              name + " " + brand
+                          )
+
+                          record = {
+                              "id": pid,
+                              "chain": chain,
+                              "name": name,
+                              "brand": brand,
+                              "barcode": gtin,
+                              "category": p.get("category"),
+                              "unit": p.get("unit"),
+                              "quantity": p.get("quantity"),
+                              "price_date": DATE,
+                              "source_sha256": revision,
+                              "price_shard": sha(
+                                  pid.encode("utf-8")
+                              )[:2],
+                              "verified": False
+                          }
+
+                          db.execute(
+                              "INSERT INTO products "
+                              "VALUES (?, ?, ?, ?, ?, ?)",
+                              (
+                                  pid, chain, gtin,
+                                  name, search_name,
+                                  encode(record).decode()
+                              )
+                          )
+
+                          words = {
+                              word for word in
+                              search_name.split()
+                              if 2 <= len(word) <= 64
+                          }
+
+                          db.executemany(
+                              "INSERT INTO tokens "
+                              "VALUES (?, ?)",
+                              [
+                                  (word, pid)
+                                  for word in sorted(words)
+                              ]
+                          )
+
+                          count += 1
+
+                  if count != manifest["products_count"]:
+                      raise RuntimeError(
+                          "PRODUCT_COUNT_MISMATCH"
+                      )
+
+                  db.commit()
+
+                  total_products += count
+
+                  selected[chain] = {
+                      "revision": revision,
+                      "products": count,
+                      "prices": manifest["prices_count"],
+                      "manifest_key": prefix + "manifest.json"
+                  }
+
+                  print(
+                      "PRODUCTS_INDEXED", chain, count
+                  )
+
+              product_count = db.execute(
+                  "SELECT COUNT(*) FROM products"
+              ).fetchone()[0]
+
+              barcode_count = db.execute(
+                  "SELECT COUNT(DISTINCT barcode) "
+                  "FROM products "
+                  "WHERE barcode IS NOT NULL"
+              ).fetchone()[0]
+
+              token_count = db.execute(
+                  "SELECT COUNT(DISTINCT token) "
+                  "FROM tokens"
+              ).fetchone()[0]
+
+              def export_rows(kind, rows):
+                  blocks = []
+                  buffer = []
+                  size = 0
+                  count = 0
+
+                  def flush():
+                      nonlocal buffer, size
+
+                      if not buffer:
+                          return
+
+                      raw = b"\n".join(buffer) + b"\n"
+
+                      data = gzip.compress(
+                          raw, compresslevel=6, mtime=0
+                      )
+
+                      key = (
+                          f"{TARGET}{kind}/"
+                          f"{len(blocks):05d}.jsonl.gz"
+                      )
+
+                      meta = upload(key, data)
+
+                      meta["rows"] = len(buffer)
+                      meta["uncompressed_bytes"] = len(raw)
+                      meta["first"] = json.loads(
+                          buffer[0]
+                      )[0]
+                      meta["last"] = json.loads(
+                          buffer[-1]
+                      )[0]
+
+                      blocks.append(meta)
+
+                      buffer = []
+                      size = 0
+
+                  for row in rows:
+                      line = encode(list(row))
+
+                      if len(line) + 1 > MAX_BLOCK_BYTES:
+                          raise RuntimeError(
+                              "INDEX_ROW_TOO_LARGE"
+                          )
+
+                      if (
+                          size + len(line) + 1
+                          > MAX_BLOCK_BYTES
+                      ):
+                          flush()
+
+                      buffer.append(line)
+                      size += len(line) + 1
+                      count += 1
+
+                  flush()
+
+                  return {
+                      "rows": count,
+                      "blocks": blocks
+                  }
+
+              products = export_rows(
+                  "products",
+                  db.execute(
+                      "SELECT id, payload FROM products "
+                      "ORDER BY id"
+                  )
+              )
+
+              barcodes = export_rows(
+                  "barcodes",
+                  db.execute(
+                      "SELECT barcode, id FROM products "
+                      "WHERE barcode IS NOT NULL "
+                      "ORDER BY barcode, id"
+                  )
+              )
+
+              tokens = export_rows(
+                  "tokens",
+                  db.execute(
+                      "SELECT token, product_id "
+                      "FROM tokens "
+                      "ORDER BY token, product_id"
+                  )
+              )
+
+              if products["rows"] != product_count:
+                  raise RuntimeError(
+                      "INDEX_COUNT_MISMATCH"
+                  )
+
+              manifest = {
+                  "version": VERSION,
+                  "status": "index_storage_ready",
+                  "price_date": DATE,
+                  "retailers": selected,
+                  "retailers_count": len(selected),
+                  "products_count": product_count,
+                  "distinct_barcodes": barcode_count,
+                  "distinct_tokens": token_count,
+                  "products": products,
+                  "barcodes": barcodes,
+                  "tokens": tokens,
+                  "production_enabled": False,
+                  "production_verified": False,
+                  "compressed_bytes": uploaded_bytes
+              }
+
+              upload(
+                  TARGET + "manifest.json",
+                  encode(manifest)
+              )
+
+              print("==============================")
+              print("APIKON NATIONAL INDEX COMPLETE")
+              print("RETAILERS:", len(selected))
+              print("PRODUCT_RECORDS:", product_count)
+              print("DISTINCT_BARCODES:", barcode_count)
+              print("DISTINCT_TOKENS:", token_count)
+              print("PRODUCT_BLOCKS:", len(
+                  products["blocks"]
+              ))
+              print("BARCODE_BLOCKS:", len(
+                  barcodes["blocks"]
+              ))
+              print("TOKEN_BLOCKS:", len(
+                  tokens["blocks"]
+              ))
+              print("INDEX_BYTES:", uploaded_bytes)
+              print("INDEX_MIB:", round(
+                  uploaded_bytes / 1024**2, 2
+              ))
+              print("MANIFEST_VERIFIED: TRUE")
+              print("SUPABASE_MODIFIED: FALSE")
+              print("D1_MODIFIED: FALSE")
+              print("PRODUCTION_ENABLED: FALSE")
+
+              db.close()
+          PY
