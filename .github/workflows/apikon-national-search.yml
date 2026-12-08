@@ -1,4 +1,4 @@
-name: APIKON National Search Engine 5.4.0.1
+name: APIKON National Search Engine 5.4.0.2
 
 on:
   workflow_dispatch:
@@ -7,7 +7,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: apikon-national-search-v5401
+  group: apikon-national-search-v5402
   cancel-in-progress: false
 
 jobs:
@@ -28,6 +28,7 @@ jobs:
           python3 -u - <<'PY'
           import os
           import re
+          import io
           import json
           import gzip
           import hashlib
@@ -36,23 +37,27 @@ jobs:
           import subprocess
           import unicodedata
           from pathlib import Path
+          from concurrent.futures import ThreadPoolExecutor
 
-          VERSION = "5.4.0.1"
+          VERSION = "5.4.0.2"
           BUCKET = "apikon-life-prices"
           DATE = "2026-12-07"
           ENDPOINT = os.environ["R2_ENDPOINT"]
 
           SOURCE = f"national-index/v538/{DATE}/"
-          TARGET = f"national-search/v5401/{DATE}/"
+          TARGET = f"national-search/v5402/{DATE}/"
 
           MAX_SOURCE_BYTES = 64 * 1024**2
           MAX_BLOCK_BYTES = 2 * 1024**2
           MAX_TOTAL_BYTES = 512 * 1024**2
+          MAX_REVISION_CONTENT = 128 * 1024**2
 
           def aws(*args):
               return subprocess.check_output(
-                  ["aws", *args,
-                   "--endpoint-url", ENDPOINT],
+                  [
+                      "aws", *args,
+                      "--endpoint-url", ENDPOINT
+                  ],
                   timeout=300
               )
 
@@ -63,11 +68,14 @@ jobs:
               value = unicodedata.normalize(
                   "NFKD", str(value or "").casefold()
               )
+
               value = "".join(
                   c for c in value
                   if not unicodedata.combining(c)
               )
+
               value = value.replace("đ", "d")
+
               return " ".join(
                   re.findall(r"[^\W_]+", value)
               )
@@ -77,7 +85,8 @@ jobs:
 
               if not re.fullmatch(
                   r"[0-9]{8}|[0-9]{12}|"
-                  r"[0-9]{13}|[0-9]{14}", value
+                  r"[0-9]{13}|[0-9]{14}",
+                  value
               ):
                   return None
 
@@ -103,7 +112,9 @@ jobs:
               size = head["ContentLength"]
 
               if size < 1 or size > limit:
-                  raise RuntimeError("INVALID_OBJECT_SIZE")
+                  raise RuntimeError(
+                      "INVALID_OBJECT_SIZE:" + key
+                  )
 
               data = aws(
                   "s3", "cp",
@@ -115,7 +126,9 @@ jobs:
                   raise RuntimeError("SIZE_MISMATCH")
 
               if expected and sha(data) != expected:
-                  raise RuntimeError("SHA256_MISMATCH")
+                  raise RuntimeError(
+                      "SHA256_MISMATCH:" + key
+                  )
 
               return data
 
@@ -126,11 +139,153 @@ jobs:
                   separators=(",", ":")
               ).encode("utf-8")
 
+          def content_hash(meta):
+              compressed = read_object(
+                  meta["key"],
+                  MAX_SOURCE_BYTES,
+                  meta["sha256"]
+              )
+
+              if len(compressed) != meta["bytes"]:
+                  raise RuntimeError(
+                      "REVISION_SIZE_MISMATCH"
+                  )
+
+              digest = hashlib.sha256()
+              total = 0
+
+              with gzip.GzipFile(
+                  fileobj=io.BytesIO(compressed)
+              ) as stream:
+
+                  while True:
+                      chunk = stream.read(1024 * 1024)
+
+                      if not chunk:
+                          break
+
+                      total += len(chunk)
+
+                      if total > MAX_REVISION_CONTENT:
+                          raise RuntimeError(
+                              "REVISION_CONTENT_TOO_LARGE"
+                          )
+
+                      digest.update(chunk)
+
+              return digest.hexdigest()
+
+          def validate_metadata(meta, prefix):
+              key = meta["key"]
+
+              if not key.startswith(prefix):
+                  raise RuntimeError(
+                      "INVALID_REVISION_OBJECT_KEY"
+                  )
+
+              if not re.fullmatch(
+                  r"[a-f0-9]{64}", meta["sha256"]
+              ):
+                  raise RuntimeError(
+                      "INVALID_OBJECT_SHA256"
+                  )
+
+              if not (
+                  0 < meta["bytes"] <= MAX_SOURCE_BYTES
+              ):
+                  raise RuntimeError(
+                      "INVALID_REVISION_OBJECT_SIZE"
+                  )
+
+          def revision_signature(chain, revision, manifest):
+              prefix = (
+                  f"{SOURCE}{chain}/{revision}/"
+              )
+
+              products = manifest["products"]
+              stores = manifest["stores"]
+
+              if products["key"] != (
+                  prefix + "products.jsonl.gz"
+              ):
+                  raise RuntimeError(
+                      "INVALID_PRODUCT_KEY"
+                  )
+
+              if stores["key"] != (
+                  prefix + "stores.json.gz"
+              ):
+                  raise RuntimeError(
+                      "INVALID_STORE_KEY"
+                  )
+
+              validate_metadata(products, prefix)
+              validate_metadata(stores, prefix)
+
+              blocks = sorted(
+                  manifest["blocks"],
+                  key=lambda b: b["shard"]
+              )
+
+              seen = set()
+
+              for block in blocks:
+                  shard = block["shard"]
+
+                  if not re.fullmatch(
+                      r"[a-f0-9]{2}", shard
+                  ):
+                      raise RuntimeError(
+                          "INVALID_PRICE_SHARD"
+                      )
+
+                  if shard in seen:
+                      raise RuntimeError(
+                          "DUPLICATE_PRICE_SHARD"
+                      )
+
+                  seen.add(shard)
+
+                  if block["key"] != (
+                      prefix
+                      + f"prices/{shard}.jsonl.gz"
+                  ):
+                      raise RuntimeError(
+                          "INVALID_PRICE_BLOCK_KEY"
+                      )
+
+                  validate_metadata(block, prefix)
+
+              def check_block(block):
+                  return (
+                      block["shard"],
+                      content_hash(block),
+                      block["rows"]
+                  )
+
+              with ThreadPoolExecutor(
+                  max_workers=4
+              ) as pool:
+
+                  block_hashes = tuple(
+                      pool.map(check_block, blocks)
+                  )
+
+              return (
+                  content_hash(products),
+                  content_hash(stores),
+                  block_hashes
+              )
+
           uploaded_bytes = 0
 
           with tempfile.TemporaryDirectory() as temp:
+
               root = Path(temp)
-              db = sqlite3.connect(root / "index.sqlite")
+
+              db = sqlite3.connect(
+                  root / "index.sqlite"
+              )
 
               db.executescript("""
               CREATE TABLE products (
@@ -163,6 +318,7 @@ jobs:
                       )
 
                   path = root / "upload.bin"
+
                   path.write_bytes(data)
 
                   aws(
@@ -178,13 +334,21 @@ jobs:
                   )
 
                   if verified != data:
-                      raise RuntimeError("UPLOAD_MISMATCH")
+                      raise RuntimeError(
+                          "UPLOAD_MISMATCH"
+                      )
 
                   return {
                       "key": key,
                       "bytes": len(data),
                       "sha256": sha(data)
                   }
+
+              print("==============================")
+              print("APIKON NATIONAL SEARCH ENGINE")
+              print("VERSION:", VERSION)
+              print("PRICE_DATE:", DATE)
+              print("==============================")
 
               result = json.loads(aws(
                   "s3api", "list-objects-v2",
@@ -195,6 +359,7 @@ jobs:
               manifests = {}
 
               for item in result.get("Contents", []):
+
                   key = item["Key"]
 
                   match = re.fullmatch(
@@ -221,53 +386,113 @@ jobs:
                       and data["source_sha256"] == revision
                       and data["production_enabled"] is False
                   ):
-                      raise RuntimeError("INVALID_MANIFEST")
+                      raise RuntimeError(
+                          "INVALID_MANIFEST"
+                      )
 
-                  manifests.setdefault(chain, []).append(
+                  manifests.setdefault(
+                      chain, []
+                  ).append(
                       (revision, data)
                   )
 
               if len(manifests) != 35:
-                  raise RuntimeError("RETAILER_COUNT_MISMATCH")
+                  raise RuntimeError(
+                      "RETAILER_COUNT_MISMATCH"
+                  )
 
-              if sum(map(len, manifests.values())) != 36:
-                  raise RuntimeError("ARCHIVE_COUNT_MISMATCH")
+              if sum(
+                  map(len, manifests.values())
+              ) != 36:
+                  raise RuntimeError(
+                      "ARCHIVE_COUNT_MISMATCH"
+                  )
+
+              print("RETAILERS_FOUND:", len(manifests))
+              print("ARCHIVES_FOUND:", sum(
+                  map(len, manifests.values())
+              ))
 
               selected = {}
               total_products = 0
+              duplicate_revisions = 0
+
+              # Resolve duplicate revisions before
+              # building the product index.
+
+              resolved = {}
 
               for chain, revisions in sorted(
                   manifests.items()
               ):
-                  revisions.sort(key=lambda x: x[0])
 
-                  # Multiple revisions must have identical
-                  # product, store and price block content.
+                  revisions.sort(
+                      key=lambda x: x[0]
+                  )
 
-                  signatures = set()
+                  if len(revisions) > 1:
 
-                  for revision, manifest in revisions:
-                      signature = (
-                          manifest["products"]["sha256"],
-                          manifest["stores"]["sha256"],
-                          tuple(sorted(
-                              (
-                                  block["shard"],
-                                  block["sha256"],
-                                  block["rows"]
-                              )
-                              for block in manifest["blocks"]
-                          ))
+                      print(
+                          "REVISION_CHECK_STARTED",
+                          chain,
+                          len(revisions)
                       )
 
-                      signatures.add(signature)
+                      signatures = set()
 
-                  if len(signatures) != 1:
-                      raise RuntimeError(
-                          f"REVISION_CONFLICT:{chain}"
+                      for revision, manifest in revisions:
+
+                          signature = revision_signature(
+                              chain,
+                              revision,
+                              manifest
+                          )
+
+                          signatures.add(signature)
+
+                          print(
+                              "REVISION_CONTENT_CHECK",
+                              chain,
+                              revision
+                          )
+
+                      if len(signatures) != 1:
+                          raise RuntimeError(
+                              f"REVISION_CONTENT_CONFLICT:{chain}"
+                          )
+
+                      duplicate_revisions += (
+                          len(revisions) - 1
+                      )
+
+                      print(
+                          "REVISION_CONTENT_IDENTICAL",
+                          chain
                       )
 
                   revision, manifest = revisions[0]
+
+                  resolved[chain] = (
+                      revision, manifest
+                  )
+
+                  print(
+                      "REVISION_SELECTED",
+                      chain,
+                      revision
+                  )
+
+              print(
+                  "DUPLICATE_REVISIONS_EXCLUDED:",
+                  duplicate_revisions
+              )
+
+              for chain, entry in sorted(
+                  resolved.items()
+              ):
+
+                  revision, manifest = entry
+
                   meta = manifest["products"]
 
                   prefix = (
@@ -277,7 +502,11 @@ jobs:
                   if meta["key"] != (
                       prefix + "products.jsonl.gz"
                   ):
-                      raise RuntimeError("INVALID_PRODUCT_KEY")
+                      raise RuntimeError(
+                          "INVALID_PRODUCT_KEY"
+                      )
+
+                  validate_metadata(meta, prefix)
 
                   compressed = read_object(
                       meta["key"],
@@ -286,18 +515,24 @@ jobs:
                   )
 
                   if len(compressed) != meta["bytes"]:
-                      raise RuntimeError("PRODUCT_SIZE_MISMATCH")
+                      raise RuntimeError(
+                          "PRODUCT_SIZE_MISMATCH"
+                      )
 
                   path = root / "products.gz"
+
                   path.write_bytes(compressed)
 
                   count = 0
 
                   with gzip.open(
-                      path, "rt", encoding="utf-8"
+                      path,
+                      "rt",
+                      encoding="utf-8"
                   ) as stream:
 
                       for line in stream:
+
                           if len(line) > 65536:
                               raise RuntimeError(
                                   "PRODUCT_LINE_TOO_LARGE"
@@ -305,10 +540,17 @@ jobs:
 
                           p = json.loads(line)
 
-                          pid = str(p.get("id", ""))
-                          name = str(p.get("name", "")).strip()
+                          pid = str(
+                              p.get("id", "")
+                          )
 
-                          if not pid.startswith(chain + ":"):
+                          name = str(
+                              p.get("name", "")
+                          ).strip()
+
+                          if not pid.startswith(
+                              chain + ":"
+                          ):
                               raise RuntimeError(
                                   "INVALID_PRODUCT_ID"
                               )
@@ -318,8 +560,13 @@ jobs:
                                   "INVALID_PRODUCT_RECORD"
                               )
 
-                          gtin = barcode(p.get("barcode"))
-                          brand = str(p.get("brand") or "")
+                          gtin = barcode(
+                              p.get("barcode")
+                          )
+
+                          brand = str(
+                              p.get("brand") or ""
+                          )
 
                           search_name = normalize(
                               name + " " + brand
@@ -346,8 +593,11 @@ jobs:
                               "INSERT INTO products "
                               "VALUES (?, ?, ?, ?, ?, ?)",
                               (
-                                  pid, chain, gtin,
-                                  name, search_name,
+                                  pid,
+                                  chain,
+                                  gtin,
+                                  name,
+                                  search_name,
                                   encode(record).decode()
                               )
                           )
@@ -382,11 +632,15 @@ jobs:
                       "revision": revision,
                       "products": count,
                       "prices": manifest["prices_count"],
-                      "manifest_key": prefix + "manifest.json"
+                      "manifest_key": (
+                          prefix + "manifest.json"
+                      )
                   }
 
                   print(
-                      "PRODUCTS_INDEXED", chain, count
+                      "PRODUCTS_INDEXED",
+                      chain,
+                      count
                   )
 
               product_count = db.execute(
@@ -404,13 +658,30 @@ jobs:
                   "FROM tokens"
               ).fetchone()[0]
 
+              if product_count != total_products:
+                  raise RuntimeError(
+                      "TOTAL_PRODUCT_COUNT_MISMATCH"
+                  )
+
+              if product_count != 851177:
+                  raise RuntimeError(
+                      "EXPECTED_PRODUCT_COUNT_MISMATCH"
+                  )
+
+              print("PRODUCT_INDEX_READY")
+              print("PRODUCT_RECORDS:", product_count)
+              print("DISTINCT_BARCODES:", barcode_count)
+              print("DISTINCT_TOKENS:", token_count)
+
               def export_rows(kind, rows):
+
                   blocks = []
                   buffer = []
                   size = 0
                   count = 0
 
                   def flush():
+
                       nonlocal buffer, size
 
                       if not buffer:
@@ -419,7 +690,9 @@ jobs:
                       raw = b"\n".join(buffer) + b"\n"
 
                       data = gzip.compress(
-                          raw, compresslevel=6, mtime=0
+                          raw,
+                          compresslevel=6,
+                          mtime=0
                       )
 
                       key = (
@@ -430,20 +703,32 @@ jobs:
                       meta = upload(key, data)
 
                       meta["rows"] = len(buffer)
+
                       meta["uncompressed_bytes"] = len(raw)
+
                       meta["first"] = json.loads(
                           buffer[0]
                       )[0]
+
                       meta["last"] = json.loads(
                           buffer[-1]
                       )[0]
 
                       blocks.append(meta)
 
+                      print(
+                          "INDEX_BLOCK_VERIFIED",
+                          kind,
+                          len(blocks),
+                          meta["rows"],
+                          meta["bytes"]
+                      )
+
                       buffer = []
                       size = 0
 
                   for row in rows:
+
                       line = encode(list(row))
 
                       if len(line) + 1 > MAX_BLOCK_BYTES:
@@ -458,7 +743,9 @@ jobs:
                           flush()
 
                       buffer.append(line)
+
                       size += len(line) + 1
+
                       count += 1
 
                   flush()
@@ -468,6 +755,8 @@ jobs:
                       "blocks": blocks
                   }
 
+              print("EXPORT_PRODUCTS_STARTED")
+
               products = export_rows(
                   "products",
                   db.execute(
@@ -475,6 +764,8 @@ jobs:
                       "ORDER BY id"
                   )
               )
+
+              print("EXPORT_BARCODES_STARTED")
 
               barcodes = export_rows(
                   "barcodes",
@@ -484,6 +775,8 @@ jobs:
                       "ORDER BY barcode, id"
                   )
               )
+
+              print("EXPORT_TOKENS_STARTED")
 
               tokens = export_rows(
                   "tokens",
@@ -499,6 +792,35 @@ jobs:
                       "INDEX_COUNT_MISMATCH"
                   )
 
+              expected_barcode_rows = db.execute(
+                  "SELECT COUNT(*) FROM products "
+                  "WHERE barcode IS NOT NULL"
+              ).fetchone()[0]
+
+              expected_token_rows = db.execute(
+                  "SELECT COUNT(*) FROM tokens"
+              ).fetchone()[0]
+
+              if barcodes["rows"] != expected_barcode_rows:
+                  raise RuntimeError(
+                      "BARCODE_INDEX_COUNT_MISMATCH"
+                  )
+
+              if tokens["rows"] != expected_token_rows:
+                  raise RuntimeError(
+                      "TOKEN_INDEX_COUNT_MISMATCH"
+                  )
+
+              total_prices = sum(
+                  item["prices"]
+                  for item in selected.values()
+              )
+
+              if total_prices != 44024995:
+                  raise RuntimeError(
+                      "SELECTED_PRICE_COUNT_MISMATCH"
+                  )
+
               manifest = {
                   "version": VERSION,
                   "status": "index_storage_ready",
@@ -508,6 +830,10 @@ jobs:
                   "products_count": product_count,
                   "distinct_barcodes": barcode_count,
                   "distinct_tokens": token_count,
+                  "price_records": total_prices,
+                  "duplicate_revisions_excluded": (
+                      duplicate_revisions
+                  ),
                   "products": products,
                   "barcodes": barcodes,
                   "tokens": tokens,
@@ -523,27 +849,42 @@ jobs:
 
               print("==============================")
               print("APIKON NATIONAL INDEX COMPLETE")
+              print("VERSION:", VERSION)
               print("RETAILERS:", len(selected))
               print("PRODUCT_RECORDS:", product_count)
+              print("PRICE_RECORDS:", total_prices)
               print("DISTINCT_BARCODES:", barcode_count)
               print("DISTINCT_TOKENS:", token_count)
+              print("BARCODE_INDEX_ROWS:", barcodes["rows"])
+              print("TOKEN_INDEX_ROWS:", tokens["rows"])
+
+              print("DUPLICATE_REVISIONS_EXCLUDED:",
+                    duplicate_revisions)
+
               print("PRODUCT_BLOCKS:", len(
                   products["blocks"]
               ))
+
               print("BARCODE_BLOCKS:", len(
                   barcodes["blocks"]
               ))
+
               print("TOKEN_BLOCKS:", len(
                   tokens["blocks"]
               ))
+
               print("INDEX_BYTES:", uploaded_bytes)
+
               print("INDEX_MIB:", round(
                   uploaded_bytes / 1024**2, 2
               ))
+
               print("MANIFEST_VERIFIED: TRUE")
               print("SUPABASE_MODIFIED: FALSE")
               print("D1_MODIFIED: FALSE")
+              print("SOURCE_ARCHIVES_MODIFIED: FALSE")
               print("PRODUCTION_ENABLED: FALSE")
+              print("==============================")
 
               db.close()
           PY
