@@ -1,0 +1,202 @@
+name: APIKON Storage Audit 5.3.9
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Verify national storage manifests
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: "true"
+
+        run: |
+          python3 -u - <<'PY'
+          import os
+          import json
+          import re
+          import subprocess
+
+          BUCKET = "apikon-life-prices"
+          DATE = "2026-12-07"
+          ENDPOINT = os.environ["R2_ENDPOINT"]
+
+          def aws(*args):
+              return subprocess.check_output([
+                  "aws", *args,
+                  "--endpoint-url", ENDPOINT
+              ], timeout=300)
+
+          def listing(prefix):
+              result = json.loads(aws(
+                  "s3api", "list-objects-v2",
+                  "--bucket", BUCKET,
+                  "--prefix", prefix
+              ))
+              return {
+                  x["Key"]: x["Size"]
+                  for x in result.get("Contents", [])
+              }
+
+          source = listing(f"national-crawler/{DATE}/")
+          target = listing(f"national-index/v538/{DATE}/")
+
+          archives = [
+              key for key in source
+              if re.fullmatch(
+                  r"national-crawler/\d{4}-\d{2}-\d{2}/"
+                  r"[a-z0-9_-]+/[a-f0-9]{64}/retailer\.zip",
+                  key
+              )
+          ]
+
+          report = []
+          errors = []
+
+          for key in sorted(archives):
+              try:
+                  _, date, chain, sha, _ = key.split("/")
+
+                  prefix = (
+                      f"national-index/v538/"
+                      f"{date}/{chain}/{sha}/"
+                  )
+
+                  manifest_key = prefix + "manifest.json"
+
+                  if manifest_key not in target:
+                      raise RuntimeError("MANIFEST_MISSING")
+
+                  data = json.loads(aws(
+                      "s3", "cp",
+                      f"s3://{BUCKET}/{manifest_key}",
+                      "-", "--only-show-errors"
+                  ))
+
+                  if not (
+                      data["version"] == "5.3.8"
+                      and data["status"] == "storage_ready"
+                      and data["source_key"] == key
+                      and data["source_sha256"] == sha
+                      and data["chain"] == chain
+                      and data["price_date"] == date
+                      and data["production_enabled"] is False
+                  ):
+                      raise RuntimeError("MANIFEST_INVALID")
+
+                  blocks = data["blocks"]
+
+                  objects = blocks + [
+                      data["products"],
+                      data["stores"]
+                  ]
+
+                  keys = set()
+
+                  for obj in objects:
+                      object_key = obj["key"]
+
+                      if (
+                          not object_key.startswith(prefix)
+                          or object_key in keys
+                          or object_key not in target
+                          or target[object_key] != obj["bytes"]
+                          or not re.fullmatch(
+                              r"[a-f0-9]{64}", obj["sha256"]
+                          )
+                      ):
+                          raise RuntimeError("OBJECT_INVALID")
+
+                      keys.add(object_key)
+
+                  if sum(
+                      x["rows"] for x in blocks
+                  ) != data["prices_count"]:
+                      raise RuntimeError("PRICE_COUNT_MISMATCH")
+
+                  if (
+                      data["prices_count"]
+                      + data["rejected_count"]
+                      != data["source_prices"]
+                  ):
+                      raise RuntimeError("ACCOUNTING_MISMATCH")
+
+                  size = sum(
+                      x["bytes"] for x in objects
+                  )
+
+                  if size != data["total_bytes"]:
+                      raise RuntimeError("SIZE_MISMATCH")
+
+                  item = {
+                      "chain": chain,
+                      "sha256": sha,
+                      "products": data["products_count"],
+                      "stores": data["stores_count"],
+                      "source_prices": data["source_prices"],
+                      "accepted_prices": data["prices_count"],
+                      "rejected_prices": data["rejected_count"],
+                      "compressed_bytes": size,
+                      "blocks": len(blocks)
+                  }
+
+                  report.append(item)
+
+                  print("OK:", json.dumps(item))
+
+              except Exception as error:
+                  errors.append({
+                      "archive": key,
+                      "error": str(error)
+                  })
+
+                  print("FAILED:", key, str(error))
+
+          def total(field):
+              return sum(x[field] for x in report)
+
+          print("==============================")
+          print("APIKON STORAGE AUDIT")
+          print("SOURCE_ARCHIVES:", len(archives))
+          print("VERIFIED_MANIFESTS:", len(report))
+          print("FAILED_ARCHIVES:", len(errors))
+          print("RETAILERS:", len({
+              x["chain"] for x in report
+          }))
+          print("SOURCE_PRICES:", total("source_prices"))
+          print("ACCEPTED_PRICES:", total("accepted_prices"))
+          print("REJECTED_PRICES:", total("rejected_prices"))
+          print("PRODUCT_RECORDS:", total("products"))
+          print("STORE_RECORDS:", total("stores"))
+          print("PRICE_BLOCKS:", total("blocks"))
+          print("COMPRESSED_BYTES:", total("compressed_bytes"))
+          print("COMPRESSED_MIB:", round(
+              total("compressed_bytes") / 1024**2, 2
+          ))
+          print("TARGET_PREFIX_MIB:", round(
+              sum(target.values()) / 1024**2, 2
+          ))
+          print("R2_MODIFIED: FALSE")
+          print("SUPABASE_MODIFIED: FALSE")
+          print("D1_MODIFIED: FALSE")
+
+          if (
+              errors
+              or len(report) != 36
+              or len({x["chain"] for x in report}) != 35
+              or total("source_prices") != 44053969
+          ):
+              raise RuntimeError("AUDIT_FAILED")
+
+          print("AUDIT_PASSED: TRUE")
+          PY
