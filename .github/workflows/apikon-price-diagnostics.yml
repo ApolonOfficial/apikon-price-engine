@@ -1,0 +1,242 @@
+name: APIKON Price Diagnostics 5.4.0.4
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostics:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+      AWS_DEFAULT_REGION: auto
+      AWS_EC2_METADATA_DISABLED: "true"
+
+    steps:
+      - name: National Price Diagnostics
+        shell: bash
+        run: |
+          python3 -u <<'PY'
+          import os
+          import json
+          import gzip
+          import hashlib
+          import subprocess
+
+          BUCKET = "apikon-life-prices"
+          DATE = "2026-12-07"
+          ENDPOINT = os.environ["R2_ENDPOINT"]
+
+          def read(key, limit, expected=None):
+              url = f"s3://{BUCKET}/{key}"
+
+              meta = subprocess.check_output([
+                  "aws", "s3api", "head-object",
+                  "--bucket", BUCKET,
+                  "--key", key,
+                  "--endpoint-url", ENDPOINT,
+                  "--output", "json"
+              ])
+
+              size = json.loads(meta)["ContentLength"]
+
+              if not 0 < size <= limit:
+                  raise RuntimeError("OBJECT_SIZE_LIMIT")
+
+              data = subprocess.check_output([
+                  "aws", "s3", "cp", url, "-",
+                  "--endpoint-url", ENDPOINT,
+                  "--only-show-errors"
+              ])
+
+              if len(data) != size:
+                  raise RuntimeError("SIZE_MISMATCH")
+
+              if expected:
+                  actual = hashlib.sha256(data).hexdigest()
+
+                  if actual != expected:
+                      raise RuntimeError("CHECKSUM_FAILED")
+
+              return data
+
+          root = f"national-search/v5402/{DATE}/"
+
+          index = json.loads(read(
+              root + "manifest.json",
+              1024 * 1024
+          ))
+
+          if (
+              index["version"] != "5.4.0.2"
+              or index["status"] != "index_storage_ready"
+              or index["price_date"] != DATE
+              or index["retailers_count"] != 35
+              or index["production_enabled"] is not False
+              or index["production_verified"] is not False
+          ):
+              raise RuntimeError("INVALID_INDEX")
+
+          total_blocks = 0
+          total_prices = 0
+          total_stores = 0
+          total_bytes = 0
+          largest = None
+
+          for chain, selected in sorted(
+              index["retailers"].items()
+          ):
+              revision = selected["revision"]
+
+              prefix = (
+                  f"national-index/v538/{DATE}/"
+                  f"{chain}/{revision}/"
+              )
+
+              if selected["manifest_key"] != (
+                  prefix + "manifest.json"
+              ):
+                  raise RuntimeError("INVALID_MANIFEST_KEY")
+
+              manifest = json.loads(read(
+                  selected["manifest_key"],
+                  1024 * 1024
+              ))
+
+              if (
+                  manifest["version"] != "5.3.8"
+                  or manifest["status"] != "storage_ready"
+                  or manifest["chain"] != chain
+                  or manifest["price_date"] != DATE
+                  or manifest["source_sha256"] != revision
+                  or manifest["production_enabled"] is not False
+                  or manifest["production_verified"] is not False
+                  or manifest["prices_count"] != selected["prices"]
+              ):
+                  raise RuntimeError("MANIFEST_MISMATCH")
+
+              blocks = manifest["blocks"]
+
+              if not 0 < len(blocks) <= 256:
+                  raise RuntimeError("INVALID_BLOCK_COUNT")
+
+              if sum(b["rows"] for b in blocks) != (
+                  manifest["prices_count"]
+              ):
+                  raise RuntimeError("PRICE_COUNT_MISMATCH")
+
+              biggest = max(
+                  blocks,
+                  key=lambda b: b["bytes"]
+              )
+
+              total_blocks += len(blocks)
+              total_prices += manifest["prices_count"]
+              total_stores += manifest["stores_count"]
+              total_bytes += sum(
+                  b["bytes"] for b in blocks
+              )
+
+              if (
+                  largest is None
+                  or biggest["bytes"] > largest["bytes"]
+              ):
+                  largest = dict(biggest)
+                  largest["chain"] = chain
+
+              print(
+                  "RETAILER:",
+                  chain,
+                  "PRODUCTS:",
+                  manifest["products_count"],
+                  "STORES:",
+                  manifest["stores_count"],
+                  "PRICES:",
+                  manifest["prices_count"],
+                  "BLOCKS:",
+                  len(blocks),
+                  "MAX_BLOCK_BYTES:",
+                  biggest["bytes"],
+                  "MAX_BLOCK_ROWS:",
+                  max(b["rows"] for b in blocks)
+              )
+
+          if total_prices != 44024995:
+              raise RuntimeError("TOTAL_PRICE_MISMATCH")
+
+          raw = read(
+              largest["key"],
+              16 * 1024 * 1024,
+              largest["sha256"]
+          )
+
+          if len(raw) != largest["bytes"]:
+              raise RuntimeError("BLOCK_SIZE_MISMATCH")
+
+          import io
+
+          unpacked = 0
+          rows = 0
+          sample = None
+
+          with gzip.GzipFile(
+              fileobj=io.BytesIO(raw)
+          ) as stream:
+
+              while True:
+                  line = stream.readline(65537)
+
+                  if not line:
+                      break
+
+                  if len(line) > 65536:
+                      raise RuntimeError("ROW_TOO_LARGE")
+
+                  unpacked += len(line)
+
+                  if unpacked > 64 * 1024 * 1024:
+                      raise RuntimeError(
+                          "DECOMPRESSION_LIMIT"
+                      )
+
+                  row = json.loads(line)
+
+                  if not isinstance(row, list) or len(row) != 10:
+                      raise RuntimeError("INVALID_PRICE_ROW")
+
+                  if sample is None:
+                      sample = row
+
+                  rows += 1
+
+          if rows != largest["rows"]:
+              raise RuntimeError("BLOCK_ROW_MISMATCH")
+
+          print("==============================")
+          print("APIKON PRICE DIAGNOSTICS COMPLETE")
+          print("VERSION: 5.4.0.4")
+          print("RETAILERS:", len(index["retailers"]))
+          print("PRODUCTS:", index["products_count"])
+          print("PRICES:", total_prices)
+          print("STORES:", total_stores)
+          print("PRICE_BLOCKS:", total_blocks)
+          print("COMPRESSED_PRICE_MIB:",
+                round(total_bytes / 1024**2, 2))
+          print("LARGEST_BLOCK_CHAIN:", largest["chain"])
+          print("LARGEST_BLOCK_BYTES:", largest["bytes"])
+          print("LARGEST_BLOCK_UNPACKED_BYTES:", unpacked)
+          print("LARGEST_BLOCK_ROWS:", rows)
+          print("SAMPLE_PRICE_ROW:",
+                json.dumps(sample, ensure_ascii=False))
+          print("SUPABASE_MODIFIED: FALSE")
+          print("D1_MODIFIED: FALSE")
+          print("R2_MODIFIED: FALSE")
+          print("PRODUCTION_ENABLED: FALSE")
+          print("==============================")
+          PY
