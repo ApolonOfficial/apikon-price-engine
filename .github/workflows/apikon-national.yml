@@ -1,16 +1,54 @@
-name: APIKON National Price Engine 5.0.2
+
+name: APIKON National Price Engine 5.0.3
 
 on:
   workflow_dispatch:
     inputs:
       chain:
-        description: "dm za test ili all za sve trgovine"
-        default: "dm"
+        description: "Odaberi trgovca ili all"
+        default: "konzum"
         required: true
         type: choice
         options:
-          - dm
           - all
+          - konzum
+          - dm
+          - spar
+          - lidl
+          - kaufland
+          - plodine
+          - tommy
+          - studenac
+          - eurospin
+          - ktc
+          - metro
+          - trgocentar
+          - zabac
+          - vrutak
+          - ribola
+          - ntl
+          - boso
+          - brodokomerc
+          - lorenco
+          - trgovina-krk
+          - roto
+          - jadranka_trgovina
+          - gavranovic
+          - branka
+          - djelo_vodice
+          - bure
+          - dukat
+          - stridon
+          - pivac
+          - bipa
+          - zoocity
+          - petcentar
+          - inovine
+          - tisak
+          - ina
+          - petrol
+          - mueller
+
   schedule:
     - cron: '15 6 * * *'
 
@@ -22,8 +60,69 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  prepare:
+    name: Prepare retailer matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    outputs:
+      chains: ${{ steps.matrix.outputs.chains }}
+
+    steps:
+      - name: Select retailers
+        id: matrix
+        env:
+          EVENT: ${{ github.event_name }}
+          SELECTED_CHAIN: ${{ inputs.chain }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          chains = [
+              "dm", "konzum", "spar", "lidl",
+              "kaufland", "plodine", "tommy",
+              "studenac", "eurospin", "ktc",
+              "metro", "trgocentar", "zabac",
+              "vrutak", "ribola", "ntl", "boso",
+              "brodokomerc", "lorenco",
+              "trgovina-krk", "roto",
+              "jadranka_trgovina", "gavranovic",
+              "branka", "djelo_vodice", "bure",
+              "dukat", "stridon", "pivac",
+              "bipa", "zoocity", "petcentar",
+              "inovine", "tisak", "ina",
+              "petrol", "mueller"
+          ]
+
+          selected = os.environ.get(
+              "SELECTED_CHAIN", ""
+          )
+
+          if (
+              os.environ["EVENT"] == "schedule"
+              or selected == "all"
+          ):
+              result = chains
+          elif selected in chains:
+              result = [selected]
+          else:
+              raise SystemExit("Invalid retailer")
+
+          with open(
+              os.environ["GITHUB_OUTPUT"], "a"
+          ) as f:
+              f.write(
+                  "chains=" + json.dumps(result) + "\n"
+              )
+
+          print("SELECTED_RETAILERS:", result)
+          print("RETAILER_COUNT:", len(result))
+          PY
+
   crawler:
     name: ${{ matrix.chain }}
+    needs: prepare
     runs-on: ubuntu-24.04
     timeout-minutes: 200
 
@@ -31,7 +130,7 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        chain: ${{ fromJSON(github.event_name == 'schedule' && '["dm","konzum","spar","lidl","kaufland","plodine","tommy","studenac","eurospin","ktc","metro","trgocentar","zabac","vrutak","ribola","ntl","boso","brodokomerc","lorenco","trgovina-krk","roto","jadranka_trgovina","gavranovic","branka","djelo_vodice","bure","dukat","stridon","pivac","bipa","zoocity","petcentar","inovine","tisak","ina","petrol","mueller"]' || inputs.chain == 'all' && '["dm","konzum","spar","lidl","kaufland","plodine","tommy","studenac","eurospin","ktc","metro","trgocentar","zabac","vrutak","ribola","ntl","boso","brodokomerc","lorenco","trgovina-krk","roto","jadranka_trgovina","gavranovic","branka","djelo_vodice","bure","dukat","stridon","pivac","bipa","zoocity","petcentar","inovine","tisak","ina","petrol","mueller"]' || '["dm"]') }}
+        chain: ${{ fromJSON(needs.prepare.outputs.chains) }}
 
     env:
       TZ: Europe/Zagreb
@@ -52,8 +151,12 @@ jobs:
 
       - name: Download retailer prices
         run: |
+          set -euo pipefail
+
           echo "PRICE_DATE=$(date +%F)" >> "$GITHUB_ENV"
+
           mkdir -p output
+
           timeout 180m uv run --no-sync \
             -m crawler.cli.crawl output/ \
             -c "$CHAIN" -z false -v info
@@ -70,7 +173,9 @@ jobs:
 
           chain = os.environ["CHAIN"]
           day = os.environ["PRICE_DATE"]
+
           folder = Path("output") / day / chain
+
           manifest = {
               "version": "5.0.2",
               "chain": chain,
@@ -79,22 +184,35 @@ jobs:
               "production_verified": False
           }
 
-          for name in ("stores", "products", "prices"):
+          for name in (
+              "stores", "products", "prices"
+          ):
               path = folder / f"{name}.csv"
 
               if not path.is_file():
-                  raise SystemExit(f"Missing file: {path}")
+                  raise SystemExit(
+                      f"Missing file: {path}"
+                  )
 
-              with path.open(encoding="utf-8-sig", newline="") as f:
+              with path.open(
+                  encoding="utf-8-sig",
+                  newline=""
+              ) as f:
                   reader = csv.reader(f)
                   header = next(reader, None)
-                  count = sum(1 for row in reader if row)
+                  count = sum(
+                      1 for row in reader if row
+                  )
 
               if not header or count == 0:
-                  raise SystemExit(f"Empty file: {path}")
+                  raise SystemExit(
+                      f"Empty file: {path}"
+                  )
 
               with path.open("rb") as f:
-                  sha = hashlib.file_digest(f, "sha256").hexdigest()
+                  sha = hashlib.file_digest(
+                      f, "sha256"
+                  ).hexdigest()
 
               manifest["files"][path.name] = {
                   "rows": count,
@@ -108,35 +226,55 @@ jobs:
           archive = Path("retailer.zip")
 
           with zipfile.ZipFile(
-              archive, "w", zipfile.ZIP_DEFLATED,
+              archive,
+              "w",
+              zipfile.ZIP_DEFLATED,
               allowZip64=True
           ) as z:
               for name in manifest["files"]:
                   z.write(folder / name, name)
+
               z.writestr(
                   "manifest.json",
-                  json.dumps(manifest, ensure_ascii=False)
+                  json.dumps(
+                      manifest,
+                      ensure_ascii=False
+                  )
               )
 
           with zipfile.ZipFile(archive) as z:
               if z.testzip() is not None:
-                  raise SystemExit("ZIP integrity failure")
+                  raise SystemExit(
+                      "ZIP integrity failure"
+                  )
 
           if archive.stat().st_size > 536870912:
-              raise SystemExit("Archive exceeds 512 MiB")
+              raise SystemExit(
+                  "Archive exceeds 512 MiB"
+              )
 
           with archive.open("rb") as f:
-              sha = hashlib.file_digest(f, "sha256").hexdigest()
+              sha = hashlib.file_digest(
+                  f, "sha256"
+              ).hexdigest()
 
           manifest["archive_sha256"] = sha
-          manifest["archive_bytes"] = archive.stat().st_size
+          manifest["archive_bytes"] = (
+              archive.stat().st_size
+          )
 
           Path("manifest.json").write_text(
-              json.dumps(manifest, ensure_ascii=False, indent=2),
+              json.dumps(
+                  manifest,
+                  ensure_ascii=False,
+                  indent=2
+              ),
               encoding="utf-8"
           )
 
-          with open(os.environ["GITHUB_ENV"], "a") as f:
+          with open(
+              os.environ["GITHUB_ENV"], "a"
+          ) as f:
               f.write(f"ARCHIVE_SHA={sha}\n")
 
           print("APIKON_ARCHIVE_VALIDATED")
@@ -169,7 +307,8 @@ jobs:
             --endpoint-url "$R2_ENDPOINT" \
             --only-show-errors
 
-          echo "$ARCHIVE_SHA  verified.zip" | sha256sum -c -
+          echo "$ARCHIVE_SHA  verified.zip" \
+            | sha256sum -c -
 
           aws s3 cp manifest.json \
             "s3://apikon-life-prices/$PREFIX/manifest.json" \
@@ -179,5 +318,15 @@ jobs:
           echo "APIKON_R2_UPLOAD_COMPLETE"
 
           echo "## $CHAIN" >> "$GITHUB_STEP_SUMMARY"
+          echo "Engine: 5.0.3" >> "$GITHUB_STEP_SUMMARY"
+          echo "Date: $PRICE_DATE" >> "$GITHUB_STEP_SUMMARY"
           echo "R2 upload and SHA-256 verified" >> "$GITHUB_STEP_SUMMARY"
           echo "Archive: $PREFIX/retailer.zip" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report unsuccessful import
+        if: failure()
+        run: |
+          echo "## Import unsuccessful" >> "$GITHUB_STEP_SUMMARY"
+          echo "Retailer: $CHAIN" >> "$GITHUB_STEP_SUMMARY"
+          echo "Existing R2 archives preserved." >> "$GITHUB_STEP_SUMMARY"
+          echo "No replacement prices published." >> "$GITHUB_STEP_SUMMARY"
