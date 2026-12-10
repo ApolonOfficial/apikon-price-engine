@@ -1,3 +1,67 @@
+name: APIKON Smart Deals 1.1 Turbo
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: apikon-smart-deals-v11
+  cancel-in-progress: false
+env:
+  AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+  AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+  R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+  AWS_DEFAULT_REGION: auto
+  AWS_EC2_METADATA_DISABLED: 'true'
+jobs:
+  discover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      chains: ${{ steps.matrix.outputs.chains }}
+    steps:
+      - run: pip install boto3
+      - id: matrix
+        shell: bash
+        run: |
+          python - <<'PY'
+          import boto3,os,json,re
+          s=boto3.client('s3',endpoint_url=os.environ['R2_ENDPOINT'])
+          m=json.loads(s.get_object(Bucket='apikon-life-prices',Key='national-search/v5402/2026-12-07/manifest.json')['Body'].read(1048577))
+          assert m['version']=='5.4.0.2' and m['status']=='index_storage_ready' and m['price_date']=='2026-12-07' and len(m['retailers'])==35
+          chains=sorted(m['retailers']); assert all(re.fullmatch(r'[a-z0-9_-]+',c) for c in chains)
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f: f.write('chains='+json.dumps(chains)+'\n')
+          PY
+  build:
+    needs: discover
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        chain: ${{ fromJSON(needs.discover.outputs.chains) }}
+    env:
+      CHAIN: ${{ matrix.chain }}
+    steps:
+      - run: pip install boto3
+      - shell: bash
+        run: |
+          python - <<'PY'
+          import os, json, gzip, hashlib, subprocess, re, decimal, collections
+          import boto3
+          from botocore.config import Config
+          s3=boto3.client("s3",endpoint_url=os.environ["R2_ENDPOINT"],config=Config(retries={"max_attempts":5,"mode":"standard"}))
+          from pathlib import Path
+          D='2026-12-07'
+          B='apikon-life-prices'
+          ROOT=f'national-search/v5402/{D}/'
+          OUT=f'smart-deals/v11/{D}/' + os.environ['GITHUB_RUN_ID'] + '/' 
+          def get(key, meta=None, cap=64*1024*1024):
+              response=s3.get_object(Bucket=B,Key=key)
+              with response['Body'] as body:
+                  size=response['ContentLength']; assert 0<size<=cap, key
+                  if meta: assert meta['key']==key and meta['bytes']==size
+                  raw=body.read(cap+1)
               assert len(raw)==size
               if meta: assert hashlib.sha256(raw).hexdigest()==meta['sha256']
               return raw
@@ -87,4 +151,3 @@
           s.put_object(Bucket=b,Key=f'smart-deals/v11/{d}/manifest.json',Body=raw); assert get(f'smart-deals/v11/{d}/manifest.json')==raw
           print('DEALS_INDEX_READY',result['count'],'SUPABASE_MODIFIED FALSE')
           PY
-
