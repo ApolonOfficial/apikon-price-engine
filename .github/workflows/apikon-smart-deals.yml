@@ -1,0 +1,97 @@
+name: APIKON Smart Deals 1.0
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: apikon-smart-deals-v1
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+      AWS_DEFAULT_REGION: auto
+      AWS_EC2_METADATA_DISABLED: 'true'
+    steps:
+      - name: Build archived deals index
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, json, gzip, hashlib, subprocess, re, decimal, collections
+          from pathlib import Path
+          D='2026-12-07'
+          B='apikon-life-prices'
+          ROOT=f'national-search/v5402/{D}/'
+          OUT=f'smart-deals/v1/{D}/'
+          def aws(*args):
+              return subprocess.check_output(['aws','--endpoint-url',os.environ['R2_ENDPOINT'],*args])
+          def get(key, meta=None, cap=64*1024*1024):
+              size=int(aws('s3api','head-object','--bucket',B,'--key',key,'--query','ContentLength','--output','text'))
+              assert 0<size<=cap, key
+              if meta: assert meta['key']==key and meta['bytes']==size
+              raw=aws('s3','cp',f's3://{B}/{key}','-','--only-show-errors')
+              assert len(raw)==size
+              if meta: assert hashlib.sha256(raw).hexdigest()==meta['sha256']
+              return raw
+          def unpack(key,meta,cap=128*1024*1024):
+              import io
+              with gzip.GzipFile(fileobj=io.BytesIO(get(key,meta))) as f:
+                  data=f.read(cap+1)
+              assert len(data)<=cap
+              return data
+          def money(x):
+              try:
+                  v=decimal.Decimal(str(x))
+                  return v if v.is_finite() and 0<v<=1000000 else None
+              except decimal.InvalidOperation: return None
+          def put(key,raw):
+              p=Path('upload.bin');p.write_bytes(raw)
+              aws('s3','cp',str(p),f's3://{B}/{key}','--only-show-errors')
+              assert get(key,cap=max(len(raw),1))==raw
+              return dict(key=key,bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest())
+          index=json.loads(get(ROOT+'manifest.json'))
+          assert index['version']=='5.4.0.2' and index['price_date']==D and index['status']=='index_storage_ready' and index['retailers_count']==35
+          manifests=[]; total=0
+          for chain,selected in sorted(index['retailers'].items()):
+              assert re.fullmatch(r'[a-z0-9_-]+',chain)
+              rev=selected['revision']; assert re.fullmatch(r'[a-f0-9]{64}',rev)
+              prefix=f'national-index/v538/{D}/{chain}/{rev}/'
+              assert selected['manifest_key']==prefix+'manifest.json'
+              m=json.loads(get(prefix+'manifest.json'))
+              assert m['version']=='5.3.8' and m['chain']==chain and m['price_date']==D and m['source_sha256']==rev and m['prices_count']==selected['prices']
+              products={p['id']:p for p in map(json.loads,unpack(prefix+'products.jsonl.gz',m['products']).splitlines())}
+              stores=json.loads(unpack(prefix+'stores.json.gz',m['stores']))
+              best={}; rows=0
+              for block in m['blocks']:
+                  shard=block['shard']; assert re.fullmatch(r'[a-f0-9]{2}',shard)
+                  seen={}; conflicts=set(); n=0
+                  for line in unpack(prefix+'prices/'+shard+'.jsonl.gz',block).splitlines():
+                      r=json.loads(line); assert len(r)==10; n+=1
+                      k=(r[0],r[1]); sig=tuple(r)
+                      if k in seen and seen[k]!=sig: conflicts.add(k)
+                      seen[k]=sig
+                  assert n==block['rows']; rows+=n
+                  for k,r in seen.items():
+                      if k in conflicts or r[9] is False: continue
+                      price,special,anchor=map(money,(r[2],r[6],r[5]))
+                      if not price or special!=price or not str(r[7] or '').strip(): continue
+                      p=products.get(r[0]); s=stores.get(r[1]); assert p is not None and s is not None
+                      item=dict(id=r[0],chain=chain,product_name=p['name'],barcode=p.get('barcode'),category=p.get('category'),price=float(price),reference_price=float(anchor) if anchor and anchor>price else None,special_sale_type=r[7],location_id=r[1],city=s.get('city'),address=s.get('address'),price_date=D,verified=False)
+                      if r[0] not in best or price<decimal.Decimal(str(best[r[0]]['price'])): best[r[0]]=item
+              assert rows==m['prices_count']
+              items=sorted(best.values(),key=lambda x:(x['product_name'].casefold(),x['id']))
+              pages=[]
+              for i in range(0,len(items),100):
+                  raw=json.dumps(items[i:i+100],ensure_ascii=False,separators=(',',':')).encode()
+                  pages.append(put(OUT+chain+f'/{i//100:05}.json',raw))
+              manifests.append(dict(chain=chain,count=len(items),pages=pages));total+=len(items)
+              print(chain,len(items),flush=True)
+          result=dict(version='1.0',price_date=D,status='archive_ready',count=total,retailers=manifests,verified=False)
+          put(OUT+'manifest.json',json.dumps(result,separators=(',',':')).encode())
+          print('DEALS_INDEX_READY',total,'SUPABASE_MODIFIED FALSE',flush=True)
+          PY
+
